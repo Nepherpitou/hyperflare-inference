@@ -108,8 +108,69 @@ pub struct NativeResources {
     /// Largest per-thread stack requirement (bytes, kernel) among the registered kernels, read
     /// from the module images by `prepare_kernels`; consulted only under a stack-limit override.
     kernel_stack: std::result::Result<(u64, String), String>,
+    /// Parked-layer residency: the pack-derived layout plus the route counters the
+    /// injected kernel accumulates into. Absent when no layout is configured.
+    residency: Option<Residency>,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
+}
+
+/// Residency state owned by one rank's resources.
+struct Residency {
+    config: crate::residency::layout::Config,
+    counters: Counters,
+}
+
+/// Rows in the injected counter table: one per parked layer.
+const COUNTER_ROWS: usize = 64;
+
+/// Allocation name the controller uses for the injected counter table.
+const COUNTER_ALLOC: &str = "residency.counters";
+
+/// Directory of the pack being served; residency looks for `residency.json` there.
+static MODEL_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn model_root() -> Option<&'static std::path::Path> {
+    MODEL_ROOT.get().map(std::path::PathBuf::as_path)
+}
+
+/// Record the served pack's directory so the loader can find `residency.json`.
+pub fn set_model_root(path: &std::path::Path) {
+    let root = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    if MODEL_ROOT.set(root.to_path_buf()).is_ok() {
+        let path = root.join("residency.json");
+        crate::residency::note(match crate::residency::layout::load_config(&path) {
+            Ok(config) => format!(
+                "config {}: {} layers, decay {:.2}, candidates {}, publish every {}, residency on",
+                path.display(),
+                config.layers.len(),
+                config.settings.decay,
+                config.settings.candidates,
+                config.settings.publish_every
+            ),
+            Err(error) => {
+                let why = if path.is_file() {
+                    format!("unreadable: {error}")
+                } else {
+                    format!("absent: {}", path.display())
+                };
+                format!("residency off, {why}")
+            }
+        });
+    }
+}
+
+/// The injected route-count accumulator: one module, one kernel, one table.
+struct Counters {
+    module: Handle,
+    function: Handle,
+    table: u64,
+    table_bytes: usize,
+    experts: usize,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -316,6 +377,7 @@ impl NativeResources {
             owner.load_payload(files, &core, &phase, 1)?;
             owner.prepare_kernels(files, &core, &phase)?;
             owner.prepare_graphs(files, &core, &phase)?;
+            owner.debug_probe()?;
         }
         phase.finish("");
         Ok(owner)
@@ -367,6 +429,7 @@ impl NativeResources {
                 events: HashMap::new(),
                 cache: None,
                 kernel_stack: Err("kernels are not prepared".into()),
+                residency: None,
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
             };
@@ -816,12 +879,32 @@ impl NativeResources {
                 )?;
                 dynamic_shared.insert(function as usize, bytes as u32);
             }
+            let symbols: HashMap<Handle, String> =
+                if std::env::var("FLARE_DEBUG_GRAPH_ARGS").is_ok() {
+                    core.functions
+                        .iter()
+                        .filter_map(|entry| {
+                            self.functions
+                                .get(&entry.id)
+                                .map(|handle| (*handle, entry.symbol.clone()))
+                        })
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+            unsafe { self.prepare_residency()? };
             for graph in &core.graphs {
                 let mut handle = null_mut();
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut records = files.records(core, &graph.resource)?;
+                // Layer whose slot map was last seen in this graph; the MoE node that
+                // follows belongs to it, so its counts land in that layer's rows.
+                let mut current_layer: Option<u32> = None;
+                // Counter nodes are added only after the pack's own edges: CUDA rejects
+                // further dependency batches once extra kernel nodes are in the graph.
+                let mut injections: Vec<(Handle, u32, u64)> = Vec::new();
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
@@ -834,6 +917,7 @@ impl NativeResources {
                     }
                     let node = &node;
                     let mut result = null_mut();
+                    let mut inject: Option<(u32, u64)> = None;
                     match node {
                         Node::Kernel {
                             function,
@@ -864,6 +948,67 @@ impl NativeResources {
                                 .iter()
                                 .map(|a| self.bind(a))
                                 .collect::<Result<Vec<_>>>()?;
+                            // Track the parked layer this node belongs to: the slot map
+                            // appears in its routing nodes, and the MoE node that follows
+                            // carries that layer's routed counts.
+                            if let Some(residency) = self.residency.as_ref() {
+                                let words: Vec<u64> = storage
+                                    .iter()
+                                    .map(|blob| {
+                                        let mut buffer = [0u8; 8];
+                                        let take = blob.len().min(8);
+                                        buffer[..take].copy_from_slice(&blob[..take]);
+                                        u64::from_le_bytes(buffer)
+                                    })
+                                    .collect();
+                                let maps: Vec<(u64, u32)> = residency
+                                    .config
+                                    .layers
+                                    .iter()
+                                    .filter_map(|layer| {
+                                        self.allocations.get(&layer.hot_map.alloc).map(|entry| {
+                                            (
+                                                entry.address as u64 + layer.hot_map.offset,
+                                                layer.layer,
+                                            )
+                                        })
+                                    })
+                                    .collect();
+                                if let Some(layer) = words.iter().find_map(|value| {
+                                    maps.iter()
+                                        .find(|(address, _)| address == value)
+                                        .map(|(_, layer)| *layer)
+                                }) {
+                                    current_layer = Some(layer);
+                                }
+                                let symbol = core
+                                    .functions
+                                    .iter()
+                                    .find(|entry| entry.id == *function)
+                                    .map(|entry| entry.symbol.as_str())
+                                    .unwrap_or("");
+                                // Nine per-expert pointer tables 3072 bytes apart identify the
+                                // flat MoE node; arguments 15 and 16 are its int64 inputs, one
+                                // of which is the routed-count vector.
+                                let tables = (0..words.len().saturating_sub(8)).any(|start| {
+                                    (0..9).all(|index| {
+                                        words[start + index] == words[start] + index as u64 * 3072
+                                    })
+                                });
+                                if symbol.contains("exl3_moe_flat_kernel") && tables {
+                                    if let (Some(layer), Some(&counts)) = (current_layer, words.get(15))
+                                    {
+                                        // Diagnostics: count only the first `FLARE_RESIDENCY_COUNT_LAYERS`
+                                        // layers, so the price of one injected node can be measured.
+                                        let allowed = std::env::var("FLARE_RESIDENCY_COUNT_LAYERS")
+                                            .ok()
+                                            .and_then(|value| value.parse::<u32>().ok());
+                                        if allowed.is_none_or(|limit| layer < limit) {
+                                            inject = Some((layer, counts));
+                                        }
+                                    }
+                                }
+                            }
                             let mut pointers: Vec<_> =
                                 storage.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
                             let mut params = KernelParams {
@@ -1000,6 +1145,9 @@ impl NativeResources {
                         }
                     }
                     nodes.push(result);
+                    if let Some((layer, first)) = inject.take() {
+                        injections.push((result, layer, first));
+                    }
                     phase.advance(1);
                 }
                 let mut dependencies = format::Dependencies::new(graph.node_count);
@@ -1010,8 +1158,19 @@ impl NativeResources {
                     if sources.is_empty() {
                         return Ok(());
                     }
+                    let pairs: Vec<(u64, u64)> = sources
+                        .iter()
+                        .zip(destinations.iter())
+                        .map(|(source, destination)| (*source as u64, *destination as u64))
+                        .collect();
                     driver.check(
-                        "cuGraphAddDependencies_v2",
+                        &format!(
+                            "cuGraphAddDependencies_v2 for graph {} ({} edges, {} nodes, first {:?})",
+                            graph.name,
+                            sources.len(),
+                            nodes.len(),
+                            &pairs[..pairs.len().min(4)]
+                        ),
                         (driver.graph_edges)(
                             handle,
                             sources.as_ptr(),
@@ -1046,6 +1205,51 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                for (dependency, layer, first) in injections {
+                    // Argument 15 of the flat MoE node is the routed-count vector: reading
+                    // it right after the layer's MoE node keeps that layer's popularity
+                    // before the shared scratch is overwritten by the next layer.
+                    let counters = &self.residency.as_ref().expect("residency prepared").counters;
+                    let function = counters.function;
+                    let (table, experts) = (counters.table, counters.experts as u32);
+                    let mut values = [
+                        first.to_ne_bytes().to_vec(),
+                        table.to_ne_bytes().to_vec(),
+                        layer.to_ne_bytes().to_vec(),
+                        experts.to_ne_bytes().to_vec(),
+                    ];
+                    let mut pointers: Vec<_> =
+                        values.iter_mut().map(|bytes| bytes.as_mut_ptr().cast()).collect();
+                    let mut params = KernelParams {
+                        function,
+                        grid: [1, 1, 1],
+                        block: [experts, 1, 1],
+                        shared: 0,
+                        arguments: pointers.as_mut_ptr(),
+                        extra: null_mut(),
+                        kernel: null_mut(),
+                        context: null_mut(),
+                    };
+                    let mut node = null_mut();
+                    let status =
+                        (driver.graph_kernel)(&mut node, handle, &dependency, 1, &params);
+                    driver.check(
+                        &format!(
+                            "cuGraphAddKernelNode_v2 (residency counter, graph {} layer {layer})",
+                            graph.name
+                        ),
+                        status,
+                    )?;
+                    crate::residency::note(format!(
+                        "graph {}: counts for layer {layer} hooked at {first:#x}",
+                        graph.name
+                    ));
+                }
+                if std::env::var("FLARE_DEBUG_GRAPH_ARGS").is_ok() {
+                    // The handle is destroyed right after instantiation, so the walk
+                    // must happen here, with the template still alive.
+                    unsafe { self.debug_graph_arguments(&graph.name, handle, &symbols)? };
+                }
                 let mut executable = null_mut();
                 driver.check(
                     "cuGraphInstantiateWithFlags",
@@ -1157,6 +1361,34 @@ impl NativeResources {
         Ok(bytes)
     }
 
+    /// Copy `len` bytes at `offset` inside a named allocation.
+    pub fn download_range(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let span = self.allocation(name)?;
+        if offset + len > span.nbytes {
+            return Err(invalid(format!(
+                "download_range {name:?}: {offset}+{len} exceeds {} bytes",
+                span.nbytes
+            )));
+        }
+        let mut bytes = vec![0u8; len];
+        // SAFETY: the range is checked against the allocation's own extent.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.driver.check(
+                "cuMemcpyDtoH_v2",
+                (self.driver.download)(
+                    bytes.as_mut_ptr().cast(),
+                    span.address as u64 + offset as u64,
+                    len,
+                ),
+            )?;
+        }
+        Ok(bytes)
+    }
+
     /// Replace allocation contents after draining replay on the owned context.
     pub fn upload(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let a = self.allocation(name)?;
@@ -1174,6 +1406,638 @@ impl NativeResources {
                 (self.driver.upload)(a.address as u64, bytes.as_ptr().cast(), bytes.len()),
             )?;
         }
+        Ok(())
+    }
+
+    /// Diagnostic: write `bytes` at `offset` inside a named allocation.
+    pub fn upload_at(&self, name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+        let span = self.allocation(name)?;
+        if offset + bytes.len() > span.nbytes {
+            return Err(invalid(format!(
+                "upload_at {name:?}: {offset}+{} exceeds {} bytes",
+                bytes.len(),
+                span.nbytes
+            )));
+        }
+        // SAFETY: bounds are checked against the allocation's own extent.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.driver.check(
+                "cuMemcpyHtoD_v2",
+                (self.driver.upload)(
+                    span.address as u64 + offset as u64,
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Build the step-boundary residency binding from the configured layout and the
+    /// injected counters; absent when the core was loaded without a residency layout.
+    pub fn residency_binding(
+        &self,
+    ) -> Result<Option<Arc<crate::residency::controller::Binding>>> {
+        let Some(residency) = self.residency.as_ref() else {
+            return Ok(None);
+        };
+        use crate::residency::controller::DeviceIo as _;
+        let mut allocs: HashMap<String, (u64, usize)> = self
+            .allocations
+            .iter()
+            .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
+            .collect();
+        allocs.insert(
+            COUNTER_ALLOC.to_owned(),
+            (residency.counters.table, residency.counters.table_bytes),
+        );
+        let experts = residency.counters.experts as u64;
+        let settings = residency.config.settings.clone();
+        let io = Arc::new(crate::residency::io::DriverIo::new(
+            self.driver.clone(),
+            self.context,
+            allocs,
+        )?);
+        let mut layers = Vec::with_capacity(residency.config.layers.len());
+        for layout in &residency.config.layers {
+            // The bank name carries its declared VRAM prefix: mixed-<index>-<bytes>.
+            let device_bytes = layout
+                .banks
+                .first()
+                .and_then(|bank| bank.alloc.rsplit('-').next())
+                .and_then(|bytes| bytes.parse::<u64>().ok())
+                .unwrap_or(0);
+            let row_bytes = layout.banks.first().map(|bank| bank.row_bytes).unwrap_or(1);
+            let slots_in_vram = (device_bytes / row_bytes.max(1)) as usize;
+            let counts = crate::residency::layout::Place {
+                alloc: COUNTER_ALLOC.to_owned(),
+                offset: layout.layer as u64 * experts * 8,
+                row_bytes: 8,
+            };
+            // The pack ships its own expert → slot map; the plan must start from that
+            // permutation, otherwise every count would be attributed to the wrong expert
+            // and the controller would reshuffle rows towards a phantom imbalance.
+            let map_len = layout.experts as usize * layout.hot_map.row_bytes as usize;
+            let mut raw = vec![0u8; map_len];
+            io.read(&layout.hot_map.alloc, layout.hot_map.offset as usize, &mut raw)?;
+            let mut order = vec![0u32; layout.experts as usize];
+            for (expert, slot) in raw.chunks_exact(4).enumerate() {
+                let slot = i32::from_le_bytes(slot.try_into().unwrap());
+                let bad = slot < 0 || slot as usize >= order.len();
+                if bad {
+                    return Err(invalid(format!(
+                        "layer {}: live map sends expert {expert} to slot {slot}",
+                        layout.layer
+                    )));
+                }
+                order[slot as usize] = expert as u32;
+            }
+            layers.push(crate::residency::controller::LayerState::new(
+                layout.clone(),
+                counts,
+                slots_in_vram,
+                order,
+            )?);
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let row_bytes = layers
+            .first()
+            .map(|state| state.layout.tables().map(|place| place.row_bytes).sum())
+            .unwrap_or(1);
+        crate::residency::note(format!(
+            "binding: {} layers, {row_bytes} B per expert row, publish every {} steps",
+            layers.len(),
+            settings.publish_every
+        ));
+        // A map that survives a restart is the point of the policy's memory: the first
+        // production run learns the traffic, and later runs start from it. One file per
+        // rank, since each rank owns its own copy of the parked layers.
+        let map_path = model_root()
+            .map(|root| root.join(format!("residency-rank{}.map", self.rank)))
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!(
+                    "flare-residency-{}-{}.map",
+                    std::process::id(),
+                    self.rank
+                ))
+            });
+        let mut controller = crate::residency::controller::Controller::new(
+            layers,
+            &settings,
+            settings.publish_every,
+            row_bytes,
+            map_path,
+        )?;
+        // A trained map names the arrangement the previous run converged to; the device
+        // still holds the pack's, so the disagreement is repaired here, once.
+        //
+        // `FLARE_RESIDENCY_NO_RECONCILE=1` keeps the pack's arrangement: it separates the
+        // price of the trained layout from the price of the machinery itself.
+        let reconciled = if std::env::var_os("FLARE_RESIDENCY_NO_RECONCILE").is_some() {
+            0
+        } else {
+            controller.reconcile(io.as_ref())?
+        };
+        if reconciled > 0 {
+            crate::residency::note(format!(
+                "reconciled the trained map with the pack: {reconciled} row exchanges"
+            ));
+        }
+        Ok(Some(Arc::new(crate::residency::controller::Binding::new(
+            io, controller,
+        ))))
+    }
+
+    /// Load the injected route-count kernel and its table when a residency layout is
+    /// configured. The table holds two candidacy rows per layer so the run can tell
+    /// which MoE argument really carries the routed counts.
+    ///
+    /// # Safety
+    /// Binds the owner's context on the calling thread and allocates device memory.
+    unsafe fn prepare_residency(&mut self) -> Result<()> {
+        let Some(root) = model_root() else {
+            crate::residency::note("off: the pack root is unknown");
+            return Ok(());
+        };
+        let path = root.join("residency.json");
+        if !path.is_file() {
+            crate::residency::note(format!("off: no {}", path.display()));
+            return Ok(());
+        }
+        let config = crate::residency::layout::load_config(&path)?;
+        let experts = config
+            .layers
+            .first()
+            .map(|layer| layer.experts as usize)
+            .unwrap_or(0);
+        if experts == 0 {
+            return Ok(());
+        }
+        let rows = COUNTER_ROWS;
+        let table_bytes = rows * experts * 8;
+        let image: &[u8] = include_bytes!("../residency/kernels/residency_count.cubin");
+        let mut module = null_mut();
+        self.driver
+            .check("cuModuleLoadData(residency_count)", unsafe {
+                (self.driver.module_load)(&mut module, image.as_ptr().cast())
+            })?;
+        let mut function = null_mut();
+        self.driver
+            .check("cuModuleGetFunction(residency_count)", unsafe {
+                (self.driver.function)(&mut function, module, b"residency_count\0".as_ptr().cast())
+            })?;
+        let mut table = 0u64;
+        self.driver
+            .check("cuMemAlloc(residency counters)", unsafe {
+                (self.driver.allocate)(&mut table, table_bytes)
+            })?;
+        self.driver
+            .check("cuMemsetD8(residency counters)", unsafe {
+                (self.driver.zero)(table, 0, table_bytes)
+            })?;
+        self.modules.push(module);
+        crate::residency::note(format!(
+            "counters: {rows} rows x {experts} experts = {table_bytes} B at {table:#x}, {} layers",
+            config.layers.len()
+        ));
+        if let Ok(path) = std::env::var("FLARE_DEBUG_COUNTERS") {
+            // Touch `<path>.go` to dump the table between replays; the engine keeps
+            // running, so a live workload can be sampled without restarting it.
+            let driver = self.driver.clone();
+            let context = self.context as usize;
+            std::thread::spawn(move || {
+                let trigger = format!("{path}.go");
+                let mut generation = 0u32;
+                loop {
+                    if !std::path::Path::new(&trigger).exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    let mut bytes = vec![0u8; table_bytes];
+                    // SAFETY: the table belongs to this context for the process lifetime;
+                    // the copy is synchronous and touches only our own allocation.
+                    let status = unsafe {
+                        (driver.context_set)(context as *mut std::ffi::c_void);
+                        (driver.context_sync)();
+                        (driver.download)(bytes.as_mut_ptr().cast(), table, table_bytes)
+                    };
+                    let outcome = match status {
+                        0 => {
+                            // Numbered, so a series of triggers yields a trace of windows
+                            // instead of overwriting one snapshot.
+                            let target = format!("{path}.{}", generation);
+                            generation += 1;
+                            std::fs::write(&target, &bytes)
+                                .map(|()| format!("{} rows -> {target}", rows * experts))
+                                .map_err(|error| error.to_string())
+                        }
+                        code => Err(format!("cuMemcpyDtoH failed with {code}")),
+                    };
+                    match outcome {
+                        Ok(written) => crate::residency::note(format!(
+                            "counters dumped to {path}: {written}"
+                        )),
+                        Err(error) => crate::residency::note(format!(
+                            "counters dump to {path} failed: {error}"
+                        )),
+                    }
+                    let _ = std::fs::remove_file(&trigger);
+                }
+            });
+        }
+        self.residency = Some(Residency {
+            config,
+            counters: Counters {
+                module,
+                function,
+                table,
+                table_bytes,
+                experts,
+            },
+        });
+        Ok(())
+    }
+
+    /// Record kernel nodes whose arguments name a parked layer's `hot_map`, with the
+    /// whole argument signature. Needs `FLARE_DEBUG_LAYOUT`; appends one line per hit
+    /// to the file named by `FLARE_DEBUG_GRAPH_ARGS`.
+    ///
+    /// # Safety
+    /// `graph` must be a live kernel-node graph in the current context; every cast
+    /// below resolves optional driver symbols whose signatures CUDA documents.
+    unsafe fn debug_graph_arguments(
+        &self,
+        name: &str,
+        graph: Handle,
+        symbols: &HashMap<Handle, String>,
+    ) -> Result<()> {
+        type GetNodes = unsafe extern "C" fn(Handle, *mut Handle, *mut usize) -> c_int;
+        type GetType = unsafe extern "C" fn(Handle, *mut c_int) -> c_int;
+        type GetParams = unsafe extern "C" fn(Handle, *mut KernelParams) -> c_int;
+        use std::os::raw::{c_int, c_void};
+        let (Ok(path), Ok(layout_path)) = (
+            std::env::var("FLARE_DEBUG_GRAPH_ARGS"),
+            std::env::var("FLARE_DEBUG_LAYOUT"),
+        ) else {
+            return Ok(());
+        };
+        let layers = crate::residency::layout::load(std::path::Path::new(&layout_path))?;
+        let maps: Vec<(u64, u32)> = layers
+            .iter()
+            .filter_map(|layer| {
+                self.allocations.get(&layer.hot_map.alloc).map(|storage| {
+                    (storage.address as u64 + layer.hot_map.offset, layer.layer)
+                })
+            })
+            .collect();
+        let resolve = |symbol: &str| self.driver.optional(symbol);
+        let (Some(get_nodes), Some(get_type), Some(get_params)) = (
+            resolve("cuGraphGetNodes")
+                .map(|raw| std::mem::transmute::<*const c_void, GetNodes>(raw)),
+            resolve("cuGraphNodeGetType")
+                .map(|raw| std::mem::transmute::<*const c_void, GetType>(raw)),
+            resolve("cuGraphKernelNodeGetParams")
+                .map(|raw| std::mem::transmute::<*const c_void, GetParams>(raw)),
+        ) else {
+            crate::residency::note("graph walk skipped: driver lacks the graph node API");
+            return Ok(());
+        };
+        let mut count = 0usize;
+        self.driver
+            .check("cuGraphGetNodes", get_nodes(graph, null_mut(), &mut count))?;
+        let mut nodes = vec![0 as Handle; count];
+        self.driver
+            .check("cuGraphGetNodes", get_nodes(graph, nodes.as_mut_ptr(), &mut count))?;
+        let mut hits = 0usize;
+        let mut report = String::new();
+        for (node_index, node) in nodes.iter().enumerate() {
+            let mut kind = 0i32;
+            if get_type(*node, &mut kind) != 0 || kind != 0 {
+                continue;
+            }
+            let mut params: KernelParams = std::mem::zeroed();
+            if get_params(*node, &mut params) != 0 || params.arguments.is_null() {
+                continue;
+            }
+            let mut values = Vec::new();
+            let mut index = 0usize;
+            while index < 64 {
+                let (mut size, mut offset) = (0usize, 0usize);
+                if (self.driver.parameter_info)(params.function, index, &mut size, &mut offset) != 0
+                {
+                    break;
+                }
+                let location = *params.arguments.add(index) as *const u8;
+                if location.is_null() {
+                    values.push(0);
+                } else {
+                    let mut buffer = [0u8; 8];
+                    std::ptr::copy_nonoverlapping(location, buffer.as_mut_ptr(), size.min(8));
+                    values.push(u64::from_le_bytes(buffer));
+                }
+                index += 1;
+            }
+            let layer = values
+                .iter()
+                .find_map(|value| {
+                    maps.iter()
+                        .find(|(address, _)| address == value)
+                        .map(|(_, layer)| *layer)
+                })
+                .map(|layer| layer.to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            if layer != "-" {
+                hits += 1;
+            }
+            let symbol = symbols
+                .get(&params.function)
+                .map(String::as_str)
+                .unwrap_or("?");
+            report.push_str(&format!(
+                "{name}\t{node_index}\t{layer}\t{symbol}\t{}\n",
+                values
+                    .iter()
+                    .map(|value| format!("{value:#x}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+            // A MoE node carries nine per-expert pointer tables, 3072 bytes apart: three
+            // trellis banks and six scale tables. Reading their first two entries recovers
+            // each table's base address and row stride, i.e. the layer's real layout.
+            let locate = |va: u64| -> Option<(String, usize)> {
+                self.allocations
+                    .iter()
+                    .find(|(_, storage)| {
+                        let base = storage.address as u64;
+                        base <= va && va < base + storage.nbytes as u64
+                    })
+                    .map(|(name, storage)| (name.clone(), (va - storage.address as u64) as usize))
+            };
+            let arena = layers
+                .first()
+                .map(|layer| layer.hot_map.alloc.clone())
+                .unwrap_or_default();
+            let tables = (0..values.len().saturating_sub(8)).find(|start| {
+                (0..9).all(|index| {
+                    let va = values[start + index];
+                    let Some((name, _)) = locate(va) else {
+                        return false;
+                    };
+                    name == arena && (index == 0 || va - values[start + index - 1] == 3072)
+                })
+            });
+            if let Some(start) = tables {
+                let mut line = String::new();
+                for index in 0..9 {
+                    let va = values[start + index];
+                    let Some((name, offset)) = locate(va) else {
+                        continue;
+                    };
+                    let Ok(header) = self.download_range(&name, offset, 16) else {
+                        continue;
+                    };
+                    let base = u64::from_le_bytes(header[0..8].try_into().unwrap());
+                    let next = u64::from_le_bytes(header[8..16].try_into().unwrap());
+                    line.push_str(&format!(
+                        "{index}:{name}:{offset}:{base:#x}:{:#x} ",
+                        next.wrapping_sub(base)
+                    ));
+                }
+                report.push_str(&format!(
+                    "{name}\ttables\t{node_index}\t{layer}\t{symbol}\t{line}\n"
+                ));
+            }
+        }
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| invalid(format!("FLARE_DEBUG_GRAPH_ARGS {path}: {error}")))?;
+        file.write_all(report.as_bytes())
+            .map_err(|error| invalid(format!("FLARE_DEBUG_GRAPH_ARGS write: {error}")))?;
+        crate::residency::note(format!(
+            "graph {name}: {count} nodes, {hits} mention a parked map, {} maps known",
+            maps.len()
+        ));
+        Ok(())
+    }
+
+    /// Diagnostic hooks (experiments only):
+    /// `FLARE_DEBUG_ALLOCS=<path>` dumps `name<TAB>bytes<TAB>address<TAB>memory`,
+    /// `FLARE_DEBUG_POKE=<name>:<offset>:<u32>,...` writes little-endian u32 words.
+    pub fn debug_probe(&self) -> Result<()> {
+        if let Ok(path) = std::env::var("FLARE_DEBUG_ALLOCS") {
+            if !path.is_empty() {
+                let mut entries: Vec<(&String, &Storage)> = self.allocations.iter().collect();
+                entries.sort_by_key(|(name, _)| name.to_string());
+                let mut out = String::new();
+                for (name, storage) in entries {
+                    let memory = match storage.memory {
+                        Memory::Device => "device",
+                        Memory::MappedHost => "host",
+                        Memory::Peer => "peer",
+                    };
+                    out.push_str(&format!(
+                        "{}\t{}\t{:#x}\t{}\n",
+                        name, storage.nbytes, storage.address, memory
+                    ));
+                }
+                std::fs::write(&path, out)
+                    .map_err(|error| invalid(format!("FLARE_DEBUG_ALLOCS {path}: {error}")))?;
+            }
+        }
+        if let Ok(spec) = std::env::var("FLARE_DEBUG_DUMP") {
+            // "<alloc>:<offset>:<len>:<path>[;<alloc>:<offset>:<len>:<path>]": raw bytes
+            // of device ranges, several per run.
+            for item in spec.split(';').filter(|item| !item.is_empty()) {
+                let parts: Vec<&str> = item.split(':').collect();
+                if parts.len() != 4 {
+                    return Err(invalid(format!("FLARE_DEBUG_DUMP {item:?}")));
+                }
+                let offset: usize = parts[1]
+                    .parse()
+                    .map_err(|_| invalid("FLARE_DEBUG_DUMP offset"))?;
+                let len: usize = parts[2]
+                    .parse()
+                    .map_err(|_| invalid("FLARE_DEBUG_DUMP len"))?;
+                let mut file = std::fs::File::create(parts[3])
+                    .map_err(|error| invalid(format!("FLARE_DEBUG_DUMP {}: {error}", parts[3])))?;
+                let started = std::time::Instant::now();
+                let chunk = 64 << 20;
+                let mut written = 0usize;
+                while written < len {
+                    let take = chunk.min(len - written);
+                    let bytes = self.download_range(parts[0], offset + written, take)?;
+                    use std::io::Write;
+                    file.write_all(&bytes)
+                        .map_err(|error| invalid(format!("FLARE_DEBUG_DUMP write: {error}")))?;
+                    written += take;
+                }
+                crate::residency::note(format!(
+                    "dumped {written} bytes of {} +{offset} to {} in {:?}",
+                    parts[0],
+                    parts[3],
+                    started.elapsed()
+                ));
+            }
+        }
+        if let Ok(path) = std::env::var("FLARE_DEBUG_LAYOUT") {
+            // Layout-driven residency experiments (see `residency::layout`):
+            // `FLARE_DEBUG_SWAP_SLOTS=<layer>:<slotA>:<slotB>` swaps the map entries only;
+            // `FLARE_DEBUG_ROTATE_LAYER=<layer>:<slotA>:<slotB>` exchanges the experts that
+            // own both slots — every per-slot row (three banks, six scale tables) and the map
+            // — which must leave the model output identical.
+            let layers = crate::residency::layout::load(std::path::Path::new(&path))?;
+            let rotate = std::env::var("FLARE_DEBUG_ROTATE_LAYER").ok();
+            let swap = std::env::var("FLARE_DEBUG_SWAP_SLOTS").ok();
+            let spec = rotate.as_deref().or(swap.as_deref()).unwrap_or_default();
+            if !spec.is_empty() {
+                let fields: Vec<&str> = spec.split(':').collect();
+                if fields.len() != 3 {
+                    return Err(invalid(format!("residency hook {spec:?}")));
+                }
+                let layer: u32 = fields[0]
+                    .parse()
+                    .map_err(|_| invalid("residency hook layer"))?;
+                let slot_a: usize = fields[1]
+                    .parse()
+                    .map_err(|_| invalid("residency hook slotA"))?;
+                let slot_b: usize = fields[2]
+                    .parse()
+                    .map_err(|_| invalid("residency hook slotB"))?;
+                let plan = layers
+                    .iter()
+                    .find(|plan| plan.layer == layer)
+                    .ok_or_else(|| invalid(format!("no parked layer {layer} in the layout")))?;
+                let experts = plan.experts as usize;
+                if slot_a >= experts || slot_b >= experts || slot_a == slot_b {
+                    return Err(invalid("residency hook slot out of range or equal"));
+                }
+                let map_offset = plan.hot_map.offset as usize;
+                let map_len = plan.map_bytes();
+                let mut map = self.download_range(&plan.hot_map.alloc, map_offset, map_len)?;
+                let order = plan.order(&map)?;
+                let (expert_a, expert_b) = (order[slot_a], order[slot_b]);
+                crate::residency::note(format!(
+                    "layer {layer}: slot {slot_a} holds expert {expert_a}, slot {slot_b} holds expert {expert_b}, action {}",
+                    if rotate.is_some() { "rotate" } else { "map-only" }
+                ));
+                if rotate.is_some() {
+                    let started = std::time::Instant::now();
+                    let mut bytes = 0usize;
+                    let mut verified = 0usize;
+                    for place in plan.tables() {
+                        let (source, len) = place.row(slot_a);
+                        let (target, _) = place.row(slot_b);
+                        let table = std::time::Instant::now();
+                        // Read both rows first: the swap is then two writes and the
+                        // readback below proves the exchange byte for byte.
+                        let from_source = self.download_range(&place.alloc, source, len)?;
+                        let from_target = self.download_range(&place.alloc, target, len)?;
+                        self.upload_at(&place.alloc, source, &from_target)?;
+                        self.upload_at(&place.alloc, target, &from_source)?;
+                        let check_source = self.download_range(&place.alloc, source, len)?;
+                        let check_target = self.download_range(&place.alloc, target, len)?;
+                        if check_source != from_target || check_target != from_source {
+                            return Err(invalid(format!(
+                                "layer {layer}: {} rows {slot_a}/{slot_b} did not exchange",
+                                place.alloc
+                            )));
+                        }
+                        verified += 1;
+                        bytes += 2 * len;
+                        crate::residency::note(format!(
+                            "layer {layer}: {} +{source} <-> +{target} ({len} B, exchanged) in {:?}",
+                            place.alloc,
+                            table.elapsed()
+                        ));
+                    }
+                    crate::residency::note(format!(
+                        "layer {layer}: rotated {verified}/{} tables, {} B between slots {slot_a} and {slot_b} in {:?}",
+                        plan.banks.len() + plan.aux.len(),
+                        bytes,
+                        started.elapsed()
+                    ));
+                }
+                let (entry_a, entry_b) = (expert_a as usize * 4, expert_b as usize * 4);
+                for byte in 0..4 {
+                    map.swap(entry_a + byte, entry_b + byte);
+                }
+                self.upload_at(&plan.hot_map.alloc, map_offset, &map)?;
+                let readback = self.download_range(&plan.hot_map.alloc, map_offset, map_len)?;
+                let check = plan.order(&readback)?;
+                if check[slot_a] != expert_b || check[slot_b] != expert_a {
+                    return Err(invalid(format!(
+                        "layer {layer}: map did not swap slots {slot_a} and {slot_b}"
+                    )));
+                }
+                crate::residency::note(format!(
+                    "layer {layer}: map now puts expert {expert_b} at slot {slot_a} and expert {expert_a} at slot {slot_b}, permutation intact"
+                ));
+            }
+        }
+        
+        if let Ok(spec) = std::env::var("FLARE_DEBUG_POKE") {
+            for item in spec.split(',').filter(|item| !item.is_empty()) {
+                let mut parts = item.split(':');
+                let (Some(name), Some(offset), Some(value)) =
+                    (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(invalid(format!("FLARE_DEBUG_POKE entry {item:?}")));
+                };
+                let offset: usize = offset
+                    .parse()
+                    .map_err(|_| invalid(format!("FLARE_DEBUG_POKE offset {offset:?}")))?;
+                let value: u32 = value
+                    .parse()
+                    .map_err(|_| invalid(format!("FLARE_DEBUG_POKE value {value:?}")))?;
+                self.upload_at(name, offset, &value.to_le_bytes())?;
+                eprintln!("flare: poked {name} +{offset} = {value}");
+            }
+        }
+        if let Ok(spec) = std::env::var("FLARE_DEBUG_COPY_ROWS") {
+            // "<bank>:<slotA>:<slotB>;..." exchanges whole expert rows between two
+            // slots of one bank, moving data across the VRAM/host boundary.
+            for item in spec.split(';').filter(|item| !item.is_empty()) {
+                let parts: Vec<&str> = item.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(invalid(format!("FLARE_DEBUG_COPY_ROWS {item:?}")));
+                }
+                let (name, slot_a, slot_b) = (parts[0], parts[1], parts[2]);
+                let slot_a: usize = slot_a
+                    .parse()
+                    .map_err(|_| invalid("FLARE_DEBUG_COPY_ROWS slotA"))?;
+                let slot_b: usize = slot_b
+                    .parse()
+                    .map_err(|_| invalid("FLARE_DEBUG_COPY_ROWS slotB"))?;
+                let nbytes = self.allocations[name].nbytes;
+                let row = nbytes / 384;
+                if slot_a >= 384 || slot_b >= 384 {
+                    return Err(invalid("FLARE_DEBUG_COPY_ROWS slot out of range"));
+                }
+                eprintln!(
+                    "flare: copy rows {name}: slot {slot_a} <-> {slot_b}, row {row} bytes, total {nbytes}"
+                );
+                let started = std::time::Instant::now();
+                let left = self.download_range(name, slot_a * row, row)?;
+                let right = self.download_range(name, slot_b * row, row)?;
+                self.upload_at(name, slot_a * row, &right)?;
+                self.upload_at(name, slot_b * row, &left)?;
+                eprintln!("flare: rows copied in {:?}", started.elapsed());
+            }
+        }
+        
+        
+        
+        
+        
         Ok(())
     }
 }

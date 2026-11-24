@@ -854,6 +854,9 @@ impl NativeModel {
                 "{:.1} GiB",
                 payload_bytes as f64 / (1u64 << 30) as f64
             ));
+            for rank in &model.ranks {
+                rank.debug_probe()?;
+            }
             let kernels = cores
                 .iter()
                 .map(|p| p.functions.len() as u64)

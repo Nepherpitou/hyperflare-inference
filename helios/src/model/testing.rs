@@ -390,6 +390,8 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         cache: None,
         collectives: None,
         engram: None,
+        #[cfg(feature = "runtime-core")]
+        residency: None,
         offload: None,
     }
 }

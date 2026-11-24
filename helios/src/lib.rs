@@ -17,6 +17,7 @@ pub mod grammar;
 pub mod model;
 pub mod offload;
 mod os;
+pub mod residency;
 #[cfg(feature = "server")]
 pub mod output;
 #[cfg(feature = "runtime-core")]

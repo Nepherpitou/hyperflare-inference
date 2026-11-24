@@ -203,6 +203,8 @@ pub(super) fn manifest() -> ExecutionManifest {
         input_frame_bytes: 48,
         buffers,
         graphs: vec![graph],
+        #[cfg(feature = "runtime-core")]
+        residency: None,
     }
 }
 

@@ -717,6 +717,8 @@ mod tests {
                 name: "other".into(), shape: vec![], ..buffer.clone()
             }, buffer],
             graphs: vec![], tuning_graphs: vec![],
+            #[cfg(feature = "runtime-core")]
+            residency: None,
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();

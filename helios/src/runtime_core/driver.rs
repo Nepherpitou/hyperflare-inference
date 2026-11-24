@@ -174,6 +174,19 @@ driver! {
 }
 
 impl Driver {
+    /// Resolve a symbol the required table does not carry (diagnostics only).
+    ///
+    /// # Safety
+    /// The caller must know the symbol's signature and the calling convention;
+    /// a wrong cast is undefined behaviour when the symbol is called.
+    pub unsafe fn optional(&self, name: &str) -> Option<*const c_void> {
+        let symbol = format!("{name}\0");
+        self._library
+            .get(symbol.as_bytes())
+            .ok()
+            .map(|entry| *entry)
+    }
+
     pub fn check(&self, operation: &str, status: c_int) -> Result<()> {
         if status == 0 {
             return Ok(());
