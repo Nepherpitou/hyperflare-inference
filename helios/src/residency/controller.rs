@@ -42,6 +42,15 @@ pub trait DeviceIo {
         }
         Ok(())
     }
+
+    /// Exchange two experts' entries in the per-expert pointer tables the MoE kernel
+    /// dereferences.
+    ///
+    /// The kernel reaches a row through `gate_trellis[expert]`, not through the slot map,
+    /// so moving bytes without moving the entries would leave every moved expert reading
+    /// its neighbour's weights. `tables` holds the nine table bases of one captured graph,
+    /// each `experts` pointers wide.
+    fn swap_expert_pointers(&self, tables: &[u64], expert_a: u32, expert_b: u32) -> Result<()>;
 }
 
 /// One layer's live state: layout, plan, and where its route counts live.
@@ -50,6 +59,10 @@ pub struct LayerState {
     pub layout: LayerLayout,
     pub plan: LayerPlan,
     pub counts: Place,
+    /// Per captured graph, the nine per-expert pointer table bases the MoE kernel
+    /// dereferences. Every graph that can replay this layer needs its entries moved
+    /// along with the rows.
+    pub tables: Vec<Vec<u64>>,
 }
 
 impl LayerState {
@@ -62,12 +75,14 @@ impl LayerState {
         counts: Place,
         slots_in_vram: usize,
         order: Vec<u32>,
+        tables: Vec<Vec<u64>>,
     ) -> Result<Self> {
         let plan = LayerPlan::new(order, slots_in_vram)?;
         Ok(Self {
             layout,
             plan,
             counts,
+            tables,
         })
     }
 
@@ -271,6 +286,16 @@ impl Controller {
                     break;
                 };
                 let state = &mut self.layers[index];
+                let (expert_leaving, expert_arriving) = (
+                    state
+                        .plan
+                        .expert(leaving)
+                        .ok_or_else(|| invalid("layer lost a slot"))?,
+                    state
+                        .plan
+                        .expert(arriving)
+                        .ok_or_else(|| invalid("layer lost a slot"))?,
+                );
                 exchange(
                     io,
                     state,
@@ -278,6 +303,8 @@ impl Controller {
                         slot_a: leaving,
                         slot_b: arriving,
                     },
+                    expert_leaving,
+                    expert_arriving,
                 )?;
                 state.plan.swap(leaving, arriving)?;
                 moved += 1;
@@ -309,14 +336,42 @@ impl Controller {
         };
         // Fold this window's routed counts into the policy's weighted scores. Reading
         // the counters is also the end of their window.
+        let audit = std::env::var_os("FLARE_COUNT_STATS").is_some() && self.publishes == 0;
+        let dump_path = std::env::var_os("FLARE_COUNT_DUMP");
+        let mut dumped: Vec<Vec<f32>> = Vec::new();
         for (index, state) in self.layers.iter_mut().enumerate() {
             let scores = state.scores(io)?;
+            if dump_path.is_some() && self.publishes == 0 {
+                dumped.push(scores.clone());
+            }
+            if audit && index < 3 {
+                let total: f64 = scores.iter().map(|&s| f64::from(s)).sum();
+                let used = scores.iter().filter(|&&s| s > 0.0).count();
+                let peak = scores.iter().cloned().fold(0f32, f32::max);
+                note(format!(
+                    "counts layer {}: {total:.0} routed pairs, {used} experts used, peak {peak:.0}; one token routes to top-k of them, so a window of N tokens sums to N*k",
+                    state.layout.layer
+                ));
+            }
             for (expert, weight) in scores.iter().enumerate() {
                 if *weight > 0.0 {
                     self.policy.count_value(index as u32, expert as u32, *weight);
                 }
             }
             state.reset_counts(io)?;
+        }
+        if let (Some(path), false) = (dump_path, dumped.is_empty()) {
+            let body = serde_json::json!({ "counts": dumped });
+            match serde_json::to_vec(&body) {
+                Ok(bytes) => {
+                    if let Err(error) = std::fs::write(&path, bytes) {
+                        note(format!("counts dump failed: {error}"));
+                    } else {
+                        note(format!("dumped {} count rows to {}", dumped.len(), path.to_string_lossy()));
+                    }
+                }
+                Err(error) => note(format!("counts dump encode failed: {error}")),
+            }
         }
         self.policy.note_step();
         let moves: Vec<expert_residency::Move> = self.policy.rebalance().to_vec();
@@ -342,6 +397,8 @@ impl Controller {
                     slot_a: leaving,
                     slot_b: arriving,
                 },
+                victim,
+                step.expert,
             )?;
             state.plan.swap(leaving, arriving)?;
             report.bytes += 2 * state
@@ -403,7 +460,13 @@ impl Controller {
 /// Every table is swapped; the byte comparison that proves it runs on the first
 /// table only. A wrong row size or a stale offset shows up there, and re-reading
 /// all nine would double the traffic of every move.
-fn exchange(io: &dyn DeviceIo, state: &LayerState, step: &Move) -> Result<()> {
+fn exchange(
+    io: &dyn DeviceIo,
+    state: &LayerState,
+    step: &Move,
+    expert_a: u32,
+    expert_b: u32,
+) -> Result<()> {
     let (slot_a, slot_b) = (step.slot_a, step.slot_b);
     let swaps: Vec<RowSwap<'_>> = state
         .layout
@@ -420,6 +483,11 @@ fn exchange(io: &dyn DeviceIo, state: &LayerState, step: &Move) -> Result<()> {
         })
         .collect();
     io.exchange_rows(&swaps)?;
+    // The rows moved, so the kernel's per-expert indirection has to move with them:
+    // every captured graph keeps its own nine tables, and all of them address this layer.
+    for tables in &state.tables {
+        io.swap_expert_pointers(tables, expert_a, expert_b)?;
+    }
     Ok(())
 }
 
@@ -568,6 +636,11 @@ mod tests {
         fn size(&self, alloc: &str) -> Option<usize> {
             self.buffers.borrow().get(alloc).map(Vec::len)
         }
+        fn swap_expert_pointers(&self, _tables: &[u64], _a: u32, _b: u32) -> Result<()> {
+            // The fake keeps no device address space: pointer tables are exercised on the
+            // device, where a stale entry shows up as a wrong output, not as a test failure.
+            Ok(())
+        }
     }
 
     const COUNT_OFFSET: usize = 0;
@@ -626,8 +699,14 @@ mod tests {
             offset: COUNT_OFFSET as u64,
             row_bytes: 8,
         };
-        let state =
-            LayerState::new(layer, counts, slots_in_vram, (0..experts as u32).collect()).unwrap();
+        let state = LayerState::new(
+            layer,
+            counts,
+            slots_in_vram,
+            (0..experts as u32).collect(),
+            Vec::new(),
+        )
+        .unwrap();
         let settings = crate::residency::layout::Settings {
             publish_every: 1,
             decay: 0.9,

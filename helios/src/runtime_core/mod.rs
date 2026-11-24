@@ -119,6 +119,10 @@ pub struct NativeResources {
 struct Residency {
     config: crate::residency::layout::Config,
     counters: Counters,
+    /// Per layer, the nine per-expert pointer table bases of every captured graph that
+    /// can replay it. The MoE kernel addresses rows through these tables, so a move has
+    /// to rewrite them next to the bytes.
+    tables: HashMap<u32, Vec<Vec<u64>>>,
 }
 
 /// Rows in the injected counter table: one per parked layer.
@@ -905,6 +909,9 @@ impl NativeResources {
                 // Counter nodes are added only after the pack's own edges: CUDA rejects
                 // further dependency batches once extra kernel nodes are in the graph.
                 let mut injections: Vec<(Handle, u32, u64)> = Vec::new();
+                // The same MoE node also hands over the nine per-expert pointer tables the
+                // kernel dereferences; they are collected here so moves can rewrite them.
+                let mut pointer_tables: Vec<(u32, Vec<u64>)> = Vec::new();
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
@@ -990,14 +997,25 @@ impl NativeResources {
                                 // Nine per-expert pointer tables 3072 bytes apart identify the
                                 // flat MoE node; arguments 15 and 16 are its int64 inputs, one
                                 // of which is the routed-count vector.
-                                let tables = (0..words.len().saturating_sub(8)).any(|start| {
-                                    (0..9).all(|index| {
-                                        words[start + index] == words[start] + index as u64 * 3072
-                                    })
-                                });
-                                if symbol.contains("exl3_moe_flat_kernel") && tables {
+                                let table_run = (0..words.len().saturating_sub(8))
+                                    .find(|start| {
+                                        (0..9).all(|index| {
+                                            words[start + index]
+                                                == words[*start] + index as u64 * 3072
+                                        })
+                                    });
+                                if symbol.contains("exl3_moe_flat_kernel") && table_run.is_some() {
                                     if let (Some(layer), Some(&counts)) = (current_layer, words.get(15))
                                     {
+                                        if let Some(start) = table_run {
+                                            let bases = words[start..start + 9].to_vec();
+                                            if !pointer_tables
+                                                .iter()
+                                                .any(|(owner, seen)| *owner == layer && *seen == bases)
+                                            {
+                                                pointer_tables.push((layer, bases));
+                                            }
+                                        }
                                         // Diagnostics: count only the first `FLARE_RESIDENCY_COUNT_LAYERS`
                                         // layers, so the price of one injected node can be measured.
                                         let allowed = std::env::var("FLARE_RESIDENCY_COUNT_LAYERS")
@@ -1244,6 +1262,13 @@ impl NativeResources {
                         "graph {}: counts for layer {layer} hooked at {first:#x}",
                         graph.name
                     ));
+                }
+                if !pointer_tables.is_empty()
+                    && let Some(residency) = self.residency.as_mut()
+                {
+                    for (layer, bases) in pointer_tables.drain(..) {
+                        residency.tables.entry(layer).or_default().push(bases);
+                    }
                 }
                 if std::env::var("FLARE_DEBUG_GRAPH_ARGS").is_ok() {
                     // The handle is destroyed right after instantiation, so the walk
@@ -1501,10 +1526,40 @@ impl NativeResources {
                 counts,
                 slots_in_vram,
                 order,
+                residency
+                    .tables
+                    .get(&layout.layer)
+                    .cloned()
+                    .unwrap_or_default(),
             )?);
         }
         if layers.is_empty() {
             return Ok(None);
+        }
+        // The pack's arrangement is the baseline the policy is measured against; dumping it
+        // makes the comparison a file diff instead of a guess.
+        if let Some(path) = std::env::var_os("FLARE_RESIDENCY_DUMP_MAP") {
+            let dumped: Vec<_> = layers
+                .iter()
+                .map(|state| {
+                    let count = state.layout.experts as usize;
+                    let order: Vec<u32> = (0..count)
+                        .filter_map(|slot| state.plan.expert(slot))
+                        .collect();
+                    serde_json::json!({
+                        "layer": state.layout.layer,
+                        "experts": count,
+                        "slots_in_vram": state.plan.slots_in_vram(),
+                        "order": order,
+                    })
+                })
+                .collect();
+            let body = serde_json::json!({ "layers": dumped });
+            let bytes = serde_json::to_vec(&body)
+                .map_err(|error| invalid(format!("map dump encode: {error}")))?;
+            std::fs::write(std::path::PathBuf::from(path), bytes)
+                .map_err(|error| invalid(format!("map dump write: {error}")))?;
+            crate::residency::note("dumped the device slot maps");
         }
         let row_bytes = layers
             .first()
@@ -1660,6 +1715,7 @@ impl NativeResources {
                 table_bytes,
                 experts,
             },
+            tables: HashMap::new(),
         });
         Ok(())
     }
