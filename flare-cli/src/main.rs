@@ -292,6 +292,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         links: cluster::Links::from_switch_only(args.serving.roce_switch_only),
     };
     let rendezvous = args.rendezvous;
+    // The process's integrators: the loader calls them once per rank.
+    let hooks = flare_helios::hooks::Set::new()
+        .with("residency", flare_helios::residency::hooks::build);
     // SAFETY: The trusted core owners remain live until every rank drains.
     let owner = unsafe {
         let mut local = Ok;
@@ -300,7 +303,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(membership) => membership,
                 None => &mut local,
             };
-        NativeModel::load_agreeing(authorized, &local_devices, &options, &progress, agreement)?
+        NativeModel::load_agreeing(authorized, &local_devices, &options, &progress, agreement, &hooks)?
     };
     let cluster = match (owner.cluster().cloned(), membership, rendezvous) {
         (Some(cluster), Some(membership), Some(address)) => Some((cluster, membership, address)),

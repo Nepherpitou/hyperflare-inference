@@ -19,6 +19,9 @@ use crate::Result;
 pub mod controller;
 
 #[cfg(feature = "runtime-core")]
+pub mod hooks;
+
+#[cfg(feature = "runtime-core")]
 pub mod io;
 
 #[cfg(feature = "runtime-core")]

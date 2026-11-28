@@ -111,13 +111,15 @@ pub struct NativeResources {
     /// Parked-layer residency: the pack-derived layout plus the route counters the
     /// injected kernel accumulates into. Absent when no layout is configured.
     residency: Option<Residency>,
+    /// Lifecycle integrators, in registration order.
+    hooks: Vec<Box<dyn crate::hooks::Hooks>>,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
 }
 
 /// Residency state owned by one rank's resources.
 struct Residency {
-    config: crate::residency::layout::Config,
+    config: Arc<crate::residency::layout::Config>,
     counters: Counters,
     /// Per layer, the nine per-expert pointer table bases of every captured graph that
     /// can replay it. The MoE kernel addresses rows through these tables, so a move has
@@ -134,7 +136,7 @@ const COUNTER_ALLOC: &str = "residency.counters";
 /// Directory of the pack being served; residency looks for `residency.json` there.
 static MODEL_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-fn model_root() -> Option<&'static std::path::Path> {
+pub(crate) fn model_root() -> Option<&'static std::path::Path> {
     MODEL_ROOT.get().map(std::path::PathBuf::as_path)
 }
 
@@ -434,6 +436,7 @@ impl NativeResources {
                 cache: None,
                 kernel_stack: Err("kernels are not prepared".into()),
                 residency: None,
+                hooks: Vec::new(),
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
             };
@@ -1627,12 +1630,29 @@ impl NativeResources {
         ))))
     }
 
+    /// Register this rank's integrators, in the order the caller wants them run.
+    pub(crate) fn attach(&mut self, hooks: Vec<Box<dyn crate::hooks::Hooks>>) {
+        self.hooks.extend(hooks);
+    }
+
+    /// Every allocation is known and no graph is captured yet.
+    pub(crate) fn run_weights_hooks(&mut self) -> Result<()> {
+        let allocations: HashMap<String, (u64, usize)> = self
+            .allocations
+            .iter()
+            .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
+            .collect();
+        for hook in &mut self.hooks {
+            hook.on_weights_loaded(&crate::hooks::AssetsCtx {
+                allocations: &allocations,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Load the injected route-count kernel and its table when a residency layout is
     /// configured. The table holds two candidacy rows per layer so the run can tell
     /// which MoE argument really carries the routed counts.
-    ///
-    /// # Safety
-    /// Binds the owner's context on the calling thread and allocates device memory.
     unsafe fn prepare_residency(&mut self) -> Result<()> {
         let Some(root) = model_root() else {
             crate::residency::note("off: the pack root is unknown");
@@ -1643,7 +1663,7 @@ impl NativeResources {
             crate::residency::note(format!("off: no {}", path.display()));
             return Ok(());
         }
-        let config = crate::residency::layout::load_config(&path)?;
+        let config = Arc::new(crate::residency::layout::load_config(&path)?);
         let experts = config
             .layers
             .first()

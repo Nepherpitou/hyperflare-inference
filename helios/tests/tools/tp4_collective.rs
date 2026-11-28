@@ -105,7 +105,7 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     // 8192-token minimum is intended for model-serving memory allocation.
     let options = LoadOptions { kv_cache_limit: KvCacheLimit::Context, ..LoadOptions::default() };
     let owner = unsafe { NativeModel::load(test_support::authorize(root.join("core")),
-        &[0, 1, 2, 3], &options, &StartupProgress::silent())? };
+        &[0, 1, 2, 3], &options, &StartupProgress::silent(), &flare_helios::hooks::Set::default())? };
     let manifests = owner.manifests()?;
     assert_eq!(manifests.len(), 4);
     let driver = Driver::new()?;

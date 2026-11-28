@@ -6,8 +6,9 @@
 //! Lifecycle hooks for one rank's native resources.
 //!
 //! One method per point where an integrator has work that is not graph or stream
-//! mechanics; every body is a no-op by default. Implementors are registered as
-//! `Vec<Box<dyn Hooks>>`, run in vector order, and an error aborts the point.
+//! mechanics; every body is a no-op by default. The embedder builds a [`Set`] at its
+//! entry point and hands it to the loader, which calls each integrator once per rank,
+//! in set order; an error aborts the point.
 //!
 //! Nothing here may name a type that belongs to an integration: the contract is
 //! sized by the engine, not by its add-ons.
@@ -18,6 +19,13 @@ use std::sync::Arc;
 use crate::execution::GraphKind;
 use crate::runtime_core::driver::{Driver, Handle};
 use crate::Result;
+
+mod set;
+
+pub use set::{Factory, Set, Source};
+
+#[cfg(test)]
+mod tests;
 
 /// One rank's lifecycle.
 pub trait Hooks: Send {

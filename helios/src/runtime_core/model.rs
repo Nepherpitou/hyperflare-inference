@@ -228,8 +228,9 @@ impl NativeModel {
         devices: &[i32],
         options: &LoadOptions,
         progress: &StartupProgress,
+        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
-        unsafe { Self::load_agreeing(authorized, devices, options, progress, &mut Ok) }
+        unsafe { Self::load_agreeing(authorized, devices, options, progress, &mut Ok, hooks) }
     }
 
     /// Load an accepted core from either format, sizing caches through `agree`.
@@ -242,10 +243,11 @@ impl NativeModel {
         options: &LoadOptions,
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
+        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
         match core {
             super::ModelCore::Legacy(authorized) => unsafe {
-                Self::load_agreeing(authorized, devices, options, progress, agree)
+                Self::load_agreeing(authorized, devices, options, progress, agree, hooks)
             },
             super::ModelCore::Payload(payload) => unsafe {
                 Self::load_agreeing(
@@ -256,6 +258,7 @@ impl NativeModel {
                     options,
                     progress,
                     agree,
+                    hooks,
                 )
             },
         }
@@ -710,7 +713,28 @@ impl NativeModel {
         options: &LoadOptions,
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
+        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
+        // Integrators are built before anything else is staged, so every phase of the
+        // load can carry one; the first point that reads device state comes later.
+        let phase = progress.phase("Initializing hooks", None);
+        let mut pending = Vec::with_capacity(devices.len());
+        let mut names = Vec::new();
+        for rank in 0..devices.len() {
+            let source = crate::hooks::Source {
+                root: crate::runtime_core::model_root(),
+                rank,
+            };
+            let built = hooks.build(&phase, &source);
+            names = built.iter().map(|hook| hook.name()).collect();
+            pending.push(built);
+        }
+        phase.finish(format!(
+            "Hooks [{}] loaded ({} of {})",
+            names.join(", "),
+            names.len(),
+            hooks.len(),
+        ));
         let Staged {
             mut cores,
             files,
@@ -769,6 +793,9 @@ impl NativeModel {
                 model
                     .ranks
                     .push(NativeResources::initialize(core, *device)?);
+            }
+            for (rank, built) in model.ranks.iter_mut().zip(pending) {
+                rank.attach(built);
             }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
             for (owner, rank) in model.ranks.iter_mut().enumerate() {
@@ -880,6 +907,8 @@ impl NativeModel {
                     ));
                 }
             }
+            // Every allocation exists and no graph is captured yet.
+            model.parallel(&cores, &files, |rank, _core, _files| rank.run_weights_hooks())?;
             let nodes = cores
                 .iter()
                 .flat_map(|p| &p.graphs)
