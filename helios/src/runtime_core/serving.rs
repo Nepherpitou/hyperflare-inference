@@ -109,8 +109,6 @@ impl NativeResources {
             input_frame_bytes: size(execution.input_frame_bytes)?,
             buffers,
             graphs,
-            #[cfg(feature = "runtime-core")]
-            residency: self.residency_binding()?,
         };
         manifest.validate()?;
         Ok(manifest)

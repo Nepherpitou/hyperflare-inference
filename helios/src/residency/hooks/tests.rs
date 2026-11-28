@@ -32,9 +32,20 @@ fn allocations() -> HashMap<String, (u64, usize)> {
     ])
 }
 
+/// The integrator as the factory would build it, without any device work.
+fn resident() -> Residency {
+    Residency {
+        config: config(),
+        root: None,
+        rank: 0,
+        counters: None,
+        binding: None,
+    }
+}
+
 #[test]
 fn a_layout_inside_its_allocations_passes() {
-    let mut hook = Residency::new(config());
+    let mut hook = resident();
     let allocations = allocations();
     let ctx = AssetsCtx {
         allocations: &allocations,
@@ -45,7 +56,7 @@ fn a_layout_inside_its_allocations_passes() {
 #[test]
 fn an_unresolved_allocation_or_an_overrun_is_rejected() {
     let allocations = allocations();
-    let mut hook = Residency::new(config());
+    let mut hook = resident();
 
     let mut short = allocations.clone();
     short.insert("bank".to_owned(), (0x2000u64, 24usize));

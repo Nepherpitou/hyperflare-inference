@@ -108,30 +108,11 @@ pub struct NativeResources {
     /// Largest per-thread stack requirement (bytes, kernel) among the registered kernels, read
     /// from the module images by `prepare_kernels`; consulted only under a stack-limit override.
     kernel_stack: std::result::Result<(u64, String), String>,
-    /// Parked-layer residency: the pack-derived layout plus the route counters the
-    /// injected kernel accumulates into. Absent when no layout is configured.
-    residency: Option<Residency>,
     /// Lifecycle integrators, in registration order.
     hooks: Vec<Box<dyn crate::hooks::Hooks>>,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
 }
-
-/// Residency state owned by one rank's resources.
-struct Residency {
-    config: Arc<crate::residency::layout::Config>,
-    counters: Counters,
-    /// Per layer, the nine per-expert pointer table bases of every captured graph that
-    /// can replay it. The MoE kernel addresses rows through these tables, so a move has
-    /// to rewrite them next to the bytes.
-    tables: HashMap<u32, Vec<Vec<u64>>>,
-}
-
-/// Rows in the injected counter table: one per parked layer.
-const COUNTER_ROWS: usize = 64;
-
-/// Allocation name the controller uses for the injected counter table.
-const COUNTER_ALLOC: &str = "residency.counters";
 
 /// Directory of the pack being served; residency looks for `residency.json` there.
 static MODEL_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -168,15 +149,6 @@ pub fn set_model_root(path: &std::path::Path) {
             }
         });
     }
-}
-
-/// The injected route-count accumulator: one module, one kernel, one table.
-struct Counters {
-    module: Handle,
-    function: Handle,
-    table: u64,
-    table_bytes: usize,
-    experts: usize,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -435,7 +407,6 @@ impl NativeResources {
                 events: HashMap::new(),
                 cache: None,
                 kernel_stack: Err("kernels are not prepared".into()),
-                residency: None,
                 hooks: Vec::new(),
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
@@ -886,35 +857,13 @@ impl NativeResources {
                 )?;
                 dynamic_shared.insert(function as usize, bytes as u32);
             }
-            let symbols: HashMap<Handle, String> =
-                if std::env::var("FLARE_DEBUG_GRAPH_ARGS").is_ok() {
-                    core.functions
-                        .iter()
-                        .filter_map(|entry| {
-                            self.functions
-                                .get(&entry.id)
-                                .map(|handle| (*handle, entry.symbol.clone()))
-                        })
-                        .collect()
-                } else {
-                    HashMap::new()
-                };
-            unsafe { self.prepare_residency()? };
+            self.run_devices_hooks()?;
             for graph in &core.graphs {
                 let mut handle = null_mut();
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut records = files.records(core, &graph.resource)?;
-                // Layer whose slot map was last seen in this graph; the MoE node that follows
-                // belongs to it, so its counts land in that layer's row.
-                let mut current_layer: Option<u32> = None;
-                // Counter nodes are added only after the pack's own edges: CUDA rejects
-                // further dependency batches once extra kernel nodes are in the graph.
-                let mut injections: Vec<(Handle, u32, u64)> = Vec::new();
-                // The same MoE node also hands over the nine per-expert pointer tables the
-                // kernel dereferences; they are collected here so moves can rewrite them.
-                let mut pointer_tables: Vec<(u32, Vec<u64>)> = Vec::new();
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
@@ -927,7 +876,6 @@ impl NativeResources {
                     }
                     let node = &node;
                     let mut result = null_mut();
-                    let mut inject: Option<(u32, u64)> = None;
                     match node {
                         Node::Kernel {
                             function,
@@ -958,83 +906,6 @@ impl NativeResources {
                                 .iter()
                                 .map(|a| self.bind(a))
                                 .collect::<Result<Vec<_>>>()?;
-                            // Track the parked layer this node belongs to: the slot map
-                            // appears in its routing nodes, and the MoE node that follows
-                            // carries that layer's routed counts.
-                            if let Some(residency) = self.residency.as_ref() {
-                                let words: Vec<u64> = storage
-                                    .iter()
-                                    .map(|blob| {
-                                        let mut buffer = [0u8; 8];
-                                        let take = blob.len().min(8);
-                                        buffer[..take].copy_from_slice(&blob[..take]);
-                                        u64::from_le_bytes(buffer)
-                                    })
-                                    .collect();
-                                // The MoE node that follows a reference to a layer's slot map is
-                                // that layer's. The nine per-expert pointer tables the node carries
-                                // are not in the pack's layout, so the map is the only key.
-                                let maps: Vec<(u64, u32)> = residency
-                                    .config
-                                    .layers
-                                    .iter()
-                                    .filter_map(|layer| {
-                                        self.allocations.get(&layer.hot_map.alloc).map(|entry| {
-                                            (
-                                                entry.address as u64 + layer.hot_map.offset,
-                                                layer.layer,
-                                            )
-                                        })
-                                    })
-                                    .collect();
-                                // The MoE node does not carry its own slot-map pointer: the map is
-                                // referenced by a node that precedes it, so a node inherits the layer
-                                // of the last map seen in this graph. The inherited label is only
-                                // trustworthy while one MoE node follows each map reference, which is
-                                // counted per graph below and reported when it does not hold.
-                                if let Some(layer) = words.iter().find_map(|value| {
-                                    maps.iter()
-                                        .find(|(address, _)| address == value)
-                                        .map(|(_, layer)| *layer)
-                                }) {
-                                    current_layer = Some(layer);
-                                }
-                                let symbol = core
-                                    .functions
-                                    .iter()
-                                    .find(|entry| entry.id == *function)
-                                    .map(|entry| entry.symbol.as_str())
-                                    .unwrap_or("");
-                                // Nine per-expert pointer tables 3072 bytes apart identify the
-                                // flat MoE node; arguments 15 and 16 are its int64 inputs, one
-                                // of which is the routed-count vector.
-                                let table_run = (0..words.len().saturating_sub(8))
-                                    .find(|start| {
-                                        (0..9).all(|index| {
-                                            words[start + index]
-                                                == words[*start] + index as u64 * 3072
-                                        })
-                                    });
-                                if symbol.contains("exl3_moe_flat_kernel")
-                                    && table_run.is_some()
-                                {
-                                    if let (Some(layer), Some(&counts)) = (current_layer, words.get(15))
-                                    {
-                                        // One map reference owns one MoE node. A graph with 38 MoE
-                                        // nodes and 37 maps has one node that references no map: it
-                                        // is the drafter, and inheriting the previous layer would merge
-                                        // its routes into that layer's row and rewrite its tables.
-                                        let claimed = pointer_tables.iter().any(|(owner, _)| *owner == layer);
-                                        if !claimed {
-                                            if let Some(start) = table_run {
-                                                let bases = words[start..start + 9].to_vec();
-                                                pointer_tables.push((layer, bases));
-                                            }
-                                            inject = Some((layer, counts));
-                                        }
-                                    }
-                                }
-                            }
                             let mut pointers: Vec<_> =
                                 storage.iter_mut().map(|a| a.as_mut_ptr().cast()).collect();
                             let mut params = KernelParams {
@@ -1171,9 +1042,6 @@ impl NativeResources {
                         }
                     }
                     nodes.push(result);
-                    if let Some((layer, first)) = inject.take() {
-                        injections.push((result, layer, first));
-                    }
                     phase.advance(1);
                 }
                 let mut dependencies = format::Dependencies::new(graph.node_count);
@@ -1231,66 +1099,6 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
-                for (dependency, layer, first) in &injections {
-                    // Argument 15 of the flat MoE node is the routed-count vector: reading
-                    // it right after the layer's MoE node keeps that layer's popularity
-                    // before the shared scratch is overwritten by the next layer.
-                    let (dependency, layer, first) = (*dependency, *layer, *first);
-                    let counters = &self.residency.as_ref().expect("residency prepared").counters;
-                    let function = counters.function;
-                    let (table, experts) = (counters.table, counters.experts as u32);
-                    let mut values = [
-                        first.to_ne_bytes().to_vec(),
-                        table.to_ne_bytes().to_vec(),
-                        layer.to_ne_bytes().to_vec(),
-                        experts.to_ne_bytes().to_vec(),
-                    ];
-                    let mut pointers: Vec<_> =
-                        values.iter_mut().map(|bytes| bytes.as_mut_ptr().cast()).collect();
-                    let mut params = KernelParams {
-                        function,
-                        grid: [1, 1, 1],
-                        block: [experts, 1, 1],
-                        shared: 0,
-                        arguments: pointers.as_mut_ptr(),
-                        extra: null_mut(),
-                        kernel: null_mut(),
-                        context: null_mut(),
-                    };
-                    let mut node = null_mut();
-                    let status =
-                        (driver.graph_kernel)(&mut node, handle, &dependency, 1, &params);
-                    driver.check(
-                        &format!(
-                            "cuGraphAddKernelNode_v2 (residency counter, graph {} layer {layer})",
-                            graph.name
-                        ),
-                        status,
-                    )?;
-                    crate::residency::note(format!(
-                        "graph {}: counts for layer {layer} hooked at {first:#x}",
-                        graph.name
-                    ));
-                }
-                if !pointer_tables.is_empty()
-                    && let Some(residency) = self.residency.as_mut()
-                {
-                    for (layer, bases) in pointer_tables.drain(..) {
-                        // The same layer appears in every graph, so one set per graph is the norm.
-                        // A layer with two MoE nodes hands over two sets per graph, and a move then
-                        // rewrites tables of a node that is not the layer's own.
-                        let sets = residency.tables.entry(layer).or_default();
-                        if sets.iter().any(|seen| *seen == bases) {
-                            continue;
-                        }
-                        sets.push(bases);
-                    }
-                }
-                if std::env::var("FLARE_DEBUG_GRAPH_ARGS").is_ok() {
-                    // The handle is destroyed right after instantiation, so the walk
-                    // must happen here, with the template still alive.
-                    unsafe { self.debug_graph_arguments(&graph.name, handle, &symbols)? };
-                }
                 let mut executable = null_mut();
                 driver.check(
                     "cuGraphInstantiateWithFlags",
@@ -1309,25 +1117,6 @@ impl NativeResources {
             }
             self.functions.clear();
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
-            if let Some(residency) = self.residency.as_ref() {
-                let mut sets: Vec<(u32, usize)> = residency
-                    .tables
-                    .iter()
-                    .map(|(layer, seen)| (*layer, seen.len()))
-                    .collect();
-                sets.sort_unstable();
-                let doubled: Vec<u32> = sets
-                    .iter()
-                    .filter(|(_, count)| *count > 1)
-                    .map(|(layer, _)| *layer)
-                    .collect();
-                crate::residency::note(format!(
-                    "pointer tables: {} layers, sets per layer {:?}..{:?}, doubled {doubled:?}",
-                    sets.len(),
-                    sets.iter().map(|(_, count)| *count).min(),
-                    sets.iter().map(|(_, count)| *count).max()
-                ));
-            }
         }
         Ok(())
     }
@@ -1497,139 +1286,6 @@ impl NativeResources {
         Ok(())
     }
 
-    /// Build the step-boundary residency binding from the configured layout and the
-    /// injected counters; absent when the core was loaded without a residency layout.
-    pub fn residency_binding(
-        &self,
-    ) -> Result<Option<Arc<crate::residency::controller::Binding>>> {
-        let Some(residency) = self.residency.as_ref() else {
-            return Ok(None);
-        };
-        use crate::residency::controller::DeviceIo as _;
-        let mut allocs: HashMap<String, (u64, usize)> = self
-            .allocations
-            .iter()
-            .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
-            .collect();
-        allocs.insert(
-            COUNTER_ALLOC.to_owned(),
-            (residency.counters.table, residency.counters.table_bytes),
-        );
-        let experts = residency.counters.experts as u64;
-        let settings = residency.config.settings.clone();
-        let io = Arc::new(crate::residency::io::DriverIo::new(
-            self.driver.clone(),
-            self.context,
-            self.device,
-            allocs,
-        )?);
-        let mut layers = Vec::with_capacity(residency.config.layers.len());
-        for layout in &residency.config.layers {
-            // The bank name carries its declared VRAM prefix: mixed-<index>-<bytes>.
-            let device_bytes = layout
-                .banks
-                .first()
-                .and_then(|bank| bank.alloc.rsplit('-').next())
-                .and_then(|bytes| bytes.parse::<u64>().ok())
-                .unwrap_or(0);
-            let row_bytes = layout.banks.first().map(|bank| bank.row_bytes).unwrap_or(1);
-            let slots_in_vram = (device_bytes / row_bytes.max(1)) as usize;
-            let counts = crate::residency::layout::Place {
-                alloc: COUNTER_ALLOC.to_owned(),
-                offset: layout.layer as u64 * experts * 8,
-                row_bytes: 8,
-            };
-            // The pack ships its own expert → slot map; the plan must start from that
-            // permutation, otherwise every count would be attributed to the wrong expert
-            // and the controller would reshuffle rows towards a phantom imbalance.
-            let map_len = layout.experts as usize * layout.hot_map.row_bytes as usize;
-            let mut raw = vec![0u8; map_len];
-            io.read(layout.hot_map.to_region(), &mut raw)?;
-            let mut order = vec![0u32; layout.experts as usize];
-            for (expert, slot) in raw.chunks_exact(4).enumerate() {
-                let slot = i32::from_le_bytes(slot.try_into().unwrap());
-                let bad = slot < 0 || slot as usize >= order.len();
-                if bad {
-                    return Err(invalid(format!(
-                        "layer {}: live map sends expert {expert} to slot {slot}",
-                        layout.layer
-                    )));
-                }
-                order[slot as usize] = expert as u32;
-            }
-            // Nine per-expert tables, one address per expert each: a node is one region
-            // of `EXL3_BLOCKS * experts * 8` bytes, so the bases must be exactly that
-            // far apart. The graph walk checked the same stride against 3072; here the
-            // layer's own expert count holds the tables to it.
-            let stride = layout.experts as u64 * 8;
-            let mut nodes = Vec::new();
-            for bases in residency
-                .tables
-                .get(&layout.layer)
-                .cloned()
-                .unwrap_or_default()
-            {
-                let base = *bases
-                    .first()
-                    .ok_or_else(|| invalid("residency: pointer set without tables"))?;
-                for (index, at) in bases.iter().enumerate() {
-                    let want = base + index as u64 * stride;
-                    if *at != want {
-                        return Err(invalid(format!(
-                            "layer {}: pointer table {index} at {at:#x}, expected {want:#x}",
-                            layout.layer
-                        )));
-                    }
-                }
-                nodes.push(crate::residency::controller::GraphNode {
-                    base: crate::residency::controller::Address::at(base),
-                    experts: layout.experts as usize,
-                });
-            }
-            layers.push(crate::residency::controller::LayerState::new(
-                layout.clone(),
-                counts,
-                slots_in_vram,
-                order,
-                nodes,
-            )?);
-        }
-        if layers.is_empty() {
-            return Ok(None);
-        }
-        let row_bytes = layers
-            .first()
-            .map(|state| state.layout.tables().map(|place| place.row_bytes).sum())
-            .unwrap_or(1);
-        crate::residency::note(format!(
-            "binding: {} layers, {row_bytes} B per expert row, publish every {} steps",
-            layers.len(),
-            settings.publish_every
-        ));
-        // A map that survives a restart is the point of the policy's memory: the first
-        // production run learns the traffic, and later runs start from it. One file per
-        // rank, since each rank owns its own copy of the parked layers.
-        let map_path = model_root()
-            .map(|root| root.join(format!("residency-rank{}.map", self.rank)))
-            .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "flare-residency-{}-{}.map",
-                    std::process::id(),
-                    self.rank
-                ))
-            });
-        let controller = crate::residency::controller::Controller::new(
-            layers,
-            &settings,
-            settings.publish_every,
-            row_bytes,
-            map_path,
-        )?;
-        Ok(Some(Arc::new(crate::residency::controller::Binding::new(
-            io, controller,
-        ))))
-    }
-
     /// Register this rank's integrators, in the order the caller wants them run.
     pub(crate) fn attach(&mut self, hooks: Vec<Box<dyn crate::hooks::Hooks>>) {
         self.hooks.extend(hooks);
@@ -1650,276 +1306,22 @@ impl NativeResources {
         Ok(())
     }
 
-    /// Load the injected route-count kernel and its table when a residency layout is
-    /// configured. The table holds two candidacy rows per layer so the run can tell
-    /// which MoE argument really carries the routed counts.
-    unsafe fn prepare_residency(&mut self) -> Result<()> {
-        let Some(root) = model_root() else {
-            crate::residency::note("off: the pack root is unknown");
-            return Ok(());
-        };
-        let path = root.join("residency.json");
-        if !path.is_file() {
-            crate::residency::note(format!("off: no {}", path.display()));
-            return Ok(());
-        }
-        let config = Arc::new(crate::residency::layout::load_config(&path)?);
-        let experts = config
-            .layers
-            .first()
-            .map(|layer| layer.experts as usize)
-            .unwrap_or(0);
-        if experts == 0 {
-            return Ok(());
-        }
-        let rows = COUNTER_ROWS;
-        let table_bytes = rows * experts * 8;
-        let image: &[u8] = include_bytes!("../residency/kernels/residency_count.cubin");
-        let mut module = null_mut();
-        self.driver
-            .check("cuModuleLoadData(residency_count)", unsafe {
-                (self.driver.module_load)(&mut module, image.as_ptr().cast())
-            })?;
-        let mut function = null_mut();
-        self.driver
-            .check("cuModuleGetFunction(residency_count)", unsafe {
-                (self.driver.function)(&mut function, module, b"residency_count\0".as_ptr().cast())
-            })?;
-        let mut table = 0u64;
-        self.driver
-            .check("cuMemAlloc(residency counters)", unsafe {
-                (self.driver.allocate)(&mut table, table_bytes)
-            })?;
-        self.driver
-            .check("cuMemsetD8(residency counters)", unsafe {
-                (self.driver.zero)(table, 0, table_bytes)
-            })?;
-        self.modules.push(module);
-        crate::residency::note(format!(
-            "counters: {rows} rows x {experts} experts = {table_bytes} B at {table:#x}, {} layers",
-            config.layers.len()
-        ));
-        if let Ok(path) = std::env::var("FLARE_DEBUG_COUNTERS") {
-            // Touch `<path>.go` to dump the table between replays; the engine keeps
-            // running, so a live workload can be sampled without restarting it.
-            let driver = self.driver.clone();
-            let context = self.context as usize;
-            std::thread::spawn(move || {
-                let trigger = format!("{path}.go");
-                let mut generation = 0u32;
-                loop {
-                    if !std::path::Path::new(&trigger).exists() {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        continue;
-                    }
-                    let mut bytes = vec![0u8; table_bytes];
-                    // SAFETY: the table belongs to this context for the process lifetime;
-                    // the copy is synchronous and touches only our own allocation.
-                    let status = unsafe {
-                        (driver.context_set)(context as *mut std::ffi::c_void);
-                        (driver.context_sync)();
-                        (driver.download)(bytes.as_mut_ptr().cast(), table, table_bytes)
-                    };
-                    let outcome = match status {
-                        0 => {
-                            // Numbered, so a series of triggers yields a trace of windows
-                            // instead of overwriting one snapshot.
-                            let target = format!("{path}.{}", generation);
-                            generation += 1;
-                            std::fs::write(&target, &bytes)
-                                .map(|()| format!("{} rows -> {target}", rows * experts))
-                                .map_err(|error| error.to_string())
-                        }
-                        code => Err(format!("cuMemcpyDtoH failed with {code}")),
-                    };
-                    match outcome {
-                        Ok(written) => crate::residency::note(format!(
-                            "counters dumped to {path}: {written}"
-                        )),
-                        Err(error) => crate::residency::note(format!(
-                            "counters dump to {path} failed: {error}"
-                        )),
-                    }
-                    let _ = std::fs::remove_file(&trigger);
-                }
-            });
-        }
-        self.residency = Some(Residency {
-            config,
-            counters: Counters {
-                module,
-                function,
-                table,
-                table_bytes,
-                experts,
-            },
-            tables: HashMap::new(),
-        });
-        Ok(())
-    }
-
-    /// Record kernel nodes whose arguments name a parked layer's `hot_map`, with the
-    /// whole argument signature. Needs `FLARE_DEBUG_LAYOUT`; appends one line per hit
-    /// to the file named by `FLARE_DEBUG_GRAPH_ARGS`.
-    ///
-    /// # Safety
-    /// `graph` must be a live kernel-node graph in the current context; every cast
-    /// below resolves optional driver symbols whose signatures CUDA documents.
-    unsafe fn debug_graph_arguments(
-        &self,
-        name: &str,
-        graph: Handle,
-        symbols: &HashMap<Handle, String>,
-    ) -> Result<()> {
-        type GetNodes = unsafe extern "C" fn(Handle, *mut Handle, *mut usize) -> c_int;
-        type GetType = unsafe extern "C" fn(Handle, *mut c_int) -> c_int;
-        type GetParams = unsafe extern "C" fn(Handle, *mut KernelParams) -> c_int;
-        use std::os::raw::{c_int, c_void};
-        let (Ok(path), Ok(layout_path)) = (
-            std::env::var("FLARE_DEBUG_GRAPH_ARGS"),
-            std::env::var("FLARE_DEBUG_LAYOUT"),
-        ) else {
-            return Ok(());
-        };
-        let layers = crate::residency::layout::load(std::path::Path::new(&layout_path))?;
-        let maps: Vec<(u64, u32)> = layers
+    /// The context is current and the kernels are prepared: a hook may build its device
+    /// side, and publish the allocations it owns.
+    pub(crate) fn run_devices_hooks(&mut self) -> Result<()> {
+        let mut allocations: HashMap<String, (u64, usize)> = self
+            .allocations
             .iter()
-            .filter_map(|layer| {
-                self.allocations.get(&layer.hot_map.alloc).map(|storage| {
-                    (storage.address as u64 + layer.hot_map.offset, layer.layer)
-                })
-            })
+            .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
             .collect();
-        let resolve = |symbol: &str| self.driver.optional(symbol);
-        let (Some(get_nodes), Some(get_type), Some(get_params)) = (
-            resolve("cuGraphGetNodes")
-                .map(|raw| std::mem::transmute::<*const c_void, GetNodes>(raw)),
-            resolve("cuGraphNodeGetType")
-                .map(|raw| std::mem::transmute::<*const c_void, GetType>(raw)),
-            resolve("cuGraphKernelNodeGetParams")
-                .map(|raw| std::mem::transmute::<*const c_void, GetParams>(raw)),
-        ) else {
-            crate::residency::note("graph walk skipped: driver lacks the graph node API");
-            return Ok(());
-        };
-        let mut count = 0usize;
-        self.driver
-            .check("cuGraphGetNodes", get_nodes(graph, null_mut(), &mut count))?;
-        let mut nodes = vec![0 as Handle; count];
-        self.driver
-            .check("cuGraphGetNodes", get_nodes(graph, nodes.as_mut_ptr(), &mut count))?;
-        let mut hits = 0usize;
-        let mut report = String::new();
-        for (node_index, node) in nodes.iter().enumerate() {
-            let mut kind = 0i32;
-            if get_type(*node, &mut kind) != 0 || kind != 0 {
-                continue;
-            }
-            let mut params: KernelParams = std::mem::zeroed();
-            if get_params(*node, &mut params) != 0 || params.arguments.is_null() {
-                continue;
-            }
-            let mut values = Vec::new();
-            let mut index = 0usize;
-            while index < 64 {
-                let (mut size, mut offset) = (0usize, 0usize);
-                if (self.driver.parameter_info)(params.function, index, &mut size, &mut offset) != 0
-                {
-                    break;
-                }
-                let location = *params.arguments.add(index) as *const u8;
-                if location.is_null() {
-                    values.push(0);
-                } else {
-                    let mut buffer = [0u8; 8];
-                    std::ptr::copy_nonoverlapping(location, buffer.as_mut_ptr(), size.min(8));
-                    values.push(u64::from_le_bytes(buffer));
-                }
-                index += 1;
-            }
-            let layer = values
-                .iter()
-                .find_map(|value| {
-                    maps.iter()
-                        .find(|(address, _)| address == value)
-                        .map(|(_, layer)| *layer)
-                })
-                .map(|layer| layer.to_string())
-                .unwrap_or_else(|| "-".to_owned());
-            if layer != "-" {
-                hits += 1;
-            }
-            let symbol = symbols
-                .get(&params.function)
-                .map(String::as_str)
-                .unwrap_or("?");
-            report.push_str(&format!(
-                "{name}\t{node_index}\t{layer}\t{symbol}\t{}\n",
-                values
-                    .iter()
-                    .map(|value| format!("{value:#x}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ));
-            // A MoE node carries nine per-expert pointer tables, 3072 bytes apart: three
-            // trellis banks and six scale tables. Reading their first two entries recovers
-            // each table's base address and row stride, i.e. the layer's real layout.
-            let locate = |va: u64| -> Option<(String, usize)> {
-                self.allocations
-                    .iter()
-                    .find(|(_, storage)| {
-                        let base = storage.address as u64;
-                        base <= va && va < base + storage.nbytes as u64
-                    })
-                    .map(|(name, storage)| (name.clone(), (va - storage.address as u64) as usize))
-            };
-            let arena = layers
-                .first()
-                .map(|layer| layer.hot_map.alloc.clone())
-                .unwrap_or_default();
-            let tables = (0..values.len().saturating_sub(8)).find(|start| {
-                (0..9).all(|index| {
-                    let va = values[start + index];
-                    let Some((name, _)) = locate(va) else {
-                        return false;
-                    };
-                    name == arena && (index == 0 || va - values[start + index - 1] == 3072)
-                })
-            });
-            if let Some(start) = tables {
-                let mut line = String::new();
-                for index in 0..9 {
-                    let va = values[start + index];
-                    let Some((name, offset)) = locate(va) else {
-                        continue;
-                    };
-                    let Ok(header) = self.download_range(&name, offset, 16) else {
-                        continue;
-                    };
-                    let base = u64::from_le_bytes(header[0..8].try_into().unwrap());
-                    let next = u64::from_le_bytes(header[8..16].try_into().unwrap());
-                    line.push_str(&format!(
-                        "{index}:{name}:{offset}:{base:#x}:{:#x} ",
-                        next.wrapping_sub(base)
-                    ));
-                }
-                report.push_str(&format!(
-                    "{name}\ttables\t{node_index}\t{layer}\t{symbol}\t{line}\n"
-                ));
-            }
+        for hook in &mut self.hooks {
+            hook.on_devices_ready(&mut crate::hooks::DevicesCtx {
+                driver: &self.driver,
+                context: self.context,
+                device: self.device,
+                allocations: &mut allocations,
+            })?;
         }
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|error| invalid(format!("FLARE_DEBUG_GRAPH_ARGS {path}: {error}")))?;
-        file.write_all(report.as_bytes())
-            .map_err(|error| invalid(format!("FLARE_DEBUG_GRAPH_ARGS write: {error}")))?;
-        crate::residency::note(format!(
-            "graph {name}: {count} nodes, {hits} mention a parked map, {} maps known",
-            maps.len()
-        ));
         Ok(())
     }
 
@@ -2159,6 +1561,10 @@ impl Drop for NativeResources {
             }
             for module in self.modules.iter().rev() {
                 (self.driver.module_unload)(*module);
+            }
+            // Executables are gone, so nothing still names a hook's kernels.
+            for hook in &mut self.hooks {
+                hook.on_shutdown();
             }
             for allocation in self.allocations.values() {
                 if allocation.nbytes == 0 {

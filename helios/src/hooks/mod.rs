@@ -37,13 +37,14 @@ pub trait Hooks: Send {
         Ok(())
     }
 
-    /// Graphs are built and not instantiated; their templates may be edited.
-    fn on_graphs_ready(&mut self, _ctx: &mut GraphsCtx<'_>) -> Result<()> {
+    /// Kernels are prepared and the rank's context is current; build the device side
+    /// here, so later points can drive what this one creates.
+    fn on_devices_ready(&mut self, _ctx: &mut DevicesCtx<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// Graphs are instantiated and uploaded; build the device side here.
-    fn on_devices_ready(&mut self, _ctx: &DevicesCtx<'_>) -> Result<()> {
+    /// Graphs are built and not instantiated; their templates may be edited.
+    fn on_graphs_ready(&mut self, _ctx: &mut GraphsCtx<'_>) -> Result<()> {
         Ok(())
     }
 
@@ -124,8 +125,8 @@ pub struct DevicesCtx<'a> {
     pub context: Handle,
     /// The rank's device ordinal.
     pub device: i32,
-    /// Allocation name -> (device address, bytes).
-    pub allocations: &'a HashMap<String, (u64, usize)>,
+    /// Allocation name -> (device address, bytes); a hook adds what it allocates here.
+    pub allocations: &'a mut HashMap<String, (u64, usize)>,
 }
 
 /// A committed plan, about to be launched.

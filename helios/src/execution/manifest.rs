@@ -247,9 +247,6 @@ pub struct ExecutionManifest {
     pub buffers: Vec<BufferDescriptor>,
     pub graphs: Vec<GraphDescriptor>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
-    /// Step-boundary expert residency, when the core was loaded with a layout.
-    #[cfg(feature = "runtime-core")]
-    pub residency: Option<std::sync::Arc<crate::residency::controller::Binding>>,
 }
 
 impl ExecutionManifest {

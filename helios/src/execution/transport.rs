@@ -1121,24 +1121,6 @@ impl GraphExecutor {
                 None
             },
         };
-        // A second frame may still be in flight on the same stream: the counter rows
-        // and the expert maps belong to both graphs, so residency moves only when the
-        // whole frame set is idle. A skipped window keeps its counts for the next one.
-        #[cfg(feature = "runtime-core")]
-        if let Some(residency) = &self.manifest.residency {
-            let idle = resources.frames.iter().all(|frame| frame.pending.is_none());
-            if idle
-                && matches!(
-                    self.manifest.graphs[pending.graph_index].kind,
-                    GraphKind::Decode | GraphKind::Speculative
-                )
-            {
-                if let Err(error) = residency.tick() {
-                    self.poison = Some(error.clone());
-                    return Err(error);
-                }
-            }
-        }
         Ok(Some(completion))
     }
 
