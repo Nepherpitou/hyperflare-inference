@@ -12,6 +12,8 @@ mod cuda;
 pub mod engram;
 pub mod error;
 pub mod execution;
+#[cfg(feature = "runtime-core")]
+pub mod hooks;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod model;
