@@ -71,52 +71,32 @@ pub struct AssetsCtx<'a> {
 }
 
 /// One kernel node of a captured graph.
-pub struct KernelCtx<'a> {
+pub struct KernelNode {
     /// Position of the node in the graph.
     pub index: usize,
     /// The kernel's symbol.
-    pub symbol: &'a str,
+    pub symbol: String,
     /// One entry per argument: the bytes the graph stores for it.
-    pub parameters: &'a [&'a [u8]],
+    pub parameters: Vec<Vec<u8>>,
 }
 
 /// One captured graph.
 pub struct TemplateCtx<'a> {
+    /// The graph's handle, for the driver calls a hook makes on it.
+    pub handle: Handle,
     /// The graph's name.
     pub name: &'a str,
     /// Every node handle, by position.
     pub nodes: &'a [Handle],
-    /// The kernels that carry parameters worth inspecting.
-    pub kernels: &'a [KernelCtx<'a>],
+    /// The kernels, in build order, with the arguments the graph stores for each.
+    pub kernels: &'a [KernelNode],
 }
 
-/// Graph editing over the driver; hooks never touch CUDA calls.
-pub trait GraphEditor {
-    /// Add a kernel node after `after` and return its handle.
-    fn add_kernel(&mut self, graph: usize, after: Handle, kernel: Kernel) -> Result<Handle>;
-
-    /// Make `to` depend on `from`.
-    fn add_edge(&mut self, graph: usize, from: Handle, to: Handle) -> Result<()>;
-}
-
-/// The kernel a hook asks the editor to add.
-pub struct Kernel {
-    /// The kernel's function handle.
-    pub function: Handle,
-    /// Grid dimensions.
-    pub grid: [u32; 3],
-    /// Block dimensions.
-    pub block: [u32; 3],
-    /// One entry per argument: the bytes the driver binds for it.
-    pub arguments: Vec<Vec<u8>>,
-}
-
-/// The captured graphs, and the editor a hook may use on them.
+/// The captured graphs, still editable: a hook adds nodes and edges through the driver it
+/// resolved at the device point.
 pub struct GraphsCtx<'a> {
     /// Every graph, in capture order.
     pub templates: &'a [TemplateCtx<'a>],
-    /// Adds nodes and edges to a template.
-    pub editor: &'a mut (dyn GraphEditor + 'a),
 }
 
 /// The instantiated device side of this rank.

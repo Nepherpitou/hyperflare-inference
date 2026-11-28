@@ -857,11 +857,21 @@ impl NativeResources {
                 )?;
                 dynamic_shared.insert(function as usize, bytes as u32);
             }
+            // The templates stay alive until every graph is built: a hook may still edit
+            // them, so nothing is instantiated before it has seen the whole set.
+            struct Captured {
+                handle: Handle,
+                nodes: Vec<Handle>,
+                /// Position and payload of every kernel node, in build order.
+                kernels: Vec<crate::hooks::KernelNode>,
+            }
+            let mut built: Vec<Captured> = Vec::with_capacity(core.graphs.len());
             for graph in &core.graphs {
                 let mut handle = null_mut();
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
+                let mut kernels: Vec<crate::hooks::KernelNode> = Vec::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
@@ -961,6 +971,17 @@ impl NativeResources {
                                 }
                                 driver.check("cuGraphKernelNodeSetAttribute", status)?;
                             }
+                            let symbol = core
+                                .functions
+                                .iter()
+                                .find(|entry| entry.id == *function)
+                                .map(|entry| entry.symbol.clone())
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            kernels.push(crate::hooks::KernelNode {
+                                index: nodes.len(),
+                                symbol,
+                                parameters: storage,
+                            });
                         }
                         Node::Memset {
                             destination,
@@ -1098,21 +1119,48 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
+                built.push(Captured {
+                    handle,
+                    nodes,
+                    kernels,
+                });
+                phase.advance(1);
+            }
+            {
+                // The capture is already the view: a graph, its nodes, and each kernel's
+                // symbol with the bytes the graph stores for every argument.
+                let templates: Vec<crate::hooks::TemplateCtx<'_>> = built
+                    .iter()
+                    .zip(&core.graphs)
+                    .map(|(graph, spec)| crate::hooks::TemplateCtx {
+                        handle: graph.handle,
+                        name: &spec.name,
+                        nodes: &graph.nodes,
+                        kernels: &graph.kernels,
+                    })
+                    .collect();
+                for hook in &mut self.hooks {
+                    hook.on_graphs_ready(&mut crate::hooks::GraphsCtx {
+                        templates: &templates,
+                    })?;
+                }
+            }
+            // Nothing may edit a template now, so the graphs go out back to back.
+            for (graph, spec) in built.iter().zip(&core.graphs) {
                 let mut executable = null_mut();
                 driver.check(
                     "cuGraphInstantiateWithFlags",
-                    (driver.graph_instantiate)(&mut executable, handle, graph.flags),
+                    (driver.graph_instantiate)(&mut executable, graph.handle, spec.flags),
                 )?;
                 self.executables.push(executable);
-                self.names.push(graph.name.clone());
+                self.names.push(spec.name.clone());
                 driver.check(
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, null_mut()),
                 )?;
                 driver.check("cuCtxSynchronize", (driver.context_sync)())?;
-                driver.check("cuGraphDestroy", (driver.graph_destroy)(handle))?;
+                driver.check("cuGraphDestroy", (driver.graph_destroy)(graph.handle))?;
                 self.templates.pop();
-                phase.advance(1);
             }
             self.functions.clear();
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;

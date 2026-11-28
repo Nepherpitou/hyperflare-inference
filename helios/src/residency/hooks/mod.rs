@@ -33,6 +33,9 @@ pub struct Residency {
     io: Option<Arc<DriverIo>>,
     /// The plan the pack's own layout implies, adopted once the payload is loaded.
     plan: Option<Plan>,
+    /// Where every layer's live slot map sits, so a graph node can be recognised by the
+    /// addresses its arguments carry.
+    maps: Vec<(u64, u32)>,
     counters: Option<Counters>,
     /// The controller the step points will drive; nothing ticks it until then.
     #[allow(dead_code)]
@@ -84,6 +87,7 @@ pub fn build(source: &crate::hooks::Source<'_>) -> Result<Box<dyn crate::hooks::
             rank: source.rank,
             io: None,
             plan: None,
+            maps: Vec::new(),
             counters: None,
             binding: None,
         }))
@@ -133,6 +137,7 @@ impl Residency {
     unsafe fn adopt(&mut self, ctx: &AssetsCtx<'_>) -> Result<()> {
         let experts = self.experts() as u64;
         let mut layers = Vec::with_capacity(self.config.layers.len());
+        let mut maps = Vec::with_capacity(self.config.layers.len());
         for layout in &self.config.layers {
             let Some(&(address, _)) = ctx.allocations.get(&layout.hot_map.alloc) else {
                 return Err(invalid(format!(
@@ -140,6 +145,7 @@ impl Residency {
                     layout.layer, layout.hot_map.alloc
                 )));
             };
+            maps.push((address + layout.hot_map.offset, layout.layer));
             let mut raw = vec![0u8; layout.map_bytes()];
             ctx.driver
                 .check("cuMemcpyDtoH(residency map)", unsafe {
@@ -200,6 +206,7 @@ impl Residency {
             row_bytes,
             map_path: self.map_path(),
         });
+        self.maps = maps;
         Ok(())
     }
 
@@ -331,6 +338,35 @@ fn inside(
     Ok(())
 }
 
+/// First eight bytes of an argument, little endian: a pointer or a size the graph stores.
+fn word(bytes: &[u8]) -> u64 {
+    let mut buffer = [0u8; 8];
+    let take = bytes.len().min(8);
+    buffer[..take].copy_from_slice(&bytes[..take]);
+    u64::from_le_bytes(buffer)
+}
+
+/// Base of a flat MoE node's nine per-expert tables, when the node carries them: three
+/// trellis banks and six scale tables, 3072 bytes apart.
+fn table_run(words: &[u64]) -> Option<usize> {
+    (0..words.len().saturating_sub(8)).find(|start| {
+        (0..9).all(|index| words[start + index] == words[*start] + index as u64 * 3072)
+    })
+}
+
+/// Which of the pack's MoE kernels a symbol is, if it is one.
+fn kind_of(symbol: &str) -> Option<&'static str> {
+    if symbol.contains("exl3_moe_flat_kernel") {
+        Some("flat")
+    } else if symbol.contains("exl3_moe_kernel_pb") {
+        Some("pb")
+    } else if symbol.contains("exl3_moe_kernel") {
+        Some("kernel")
+    } else {
+        None
+    }
+}
+
 impl Hooks for Residency {
     fn name(&self) -> &'static str {
         "residency"
@@ -401,6 +437,94 @@ impl Hooks for Residency {
             self.config.layers.len(),
             ctx.allocations.len(),
             self.config.settings.publish_every
+        ));
+        Ok(())
+    }
+
+    fn on_graphs_ready(&mut self, ctx: &mut crate::hooks::GraphsCtx<'_>) -> Result<()> {
+        if self.maps.is_empty() {
+            return Ok(());
+        }
+        let (mut graphs, mut moe_total) = (0usize, 0usize);
+        let (mut shared, mut split) = (0usize, 0usize);
+        let mut totals: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
+        for template in ctx.templates {
+            graphs += 1;
+            let mut current: Option<u32> = None;
+            let mut claimed: Vec<u32> = Vec::new();
+            let mut kinds: std::collections::BTreeMap<&'static str, usize> =
+                std::collections::BTreeMap::new();
+            // Every kernel the layer got, in build order, with the buffer it counts from.
+            let mut twins: std::collections::BTreeMap<u32, Vec<(&'static str, u64)>> =
+                std::collections::BTreeMap::new();
+            let mut moe = 0usize;
+            for kernel in template.kernels {
+                let words: Vec<u64> = kernel.parameters.iter().map(|bytes| word(bytes)).collect();
+                if let Some(layer) = words.iter().find_map(|value| {
+                    self.maps
+                        .iter()
+                        .find(|(address, _)| address == value)
+                        .map(|(_, layer)| *layer)
+                }) {
+                    // The MoE node carries no slot map of its own: a node inherits the
+                    // layer of the last map reference seen in this graph.
+                    current = Some(layer);
+                }
+                let Some(kind) = kind_of(&kernel.symbol) else {
+                    continue;
+                };
+                if table_run(&words).is_none() {
+                    continue;
+                }
+                *kinds.entry(kind).or_default() += 1;
+                *totals.entry(kind).or_default() += 1;
+                let counts = words.get(15).copied().unwrap_or(0);
+                let Some(layer) = current.filter(|layer| !claimed.contains(layer)) else {
+                    if let Some(layer) = current {
+                        twins.entry(layer).or_default().push((kind, counts));
+                    }
+                    continue;
+                };
+                claimed.push(layer);
+                twins.entry(layer).or_default().push((kind, counts));
+                moe += 1;
+            }
+            let groups: Vec<String> = kinds
+                .iter()
+                .map(|(kind, count)| format!("{kind} x{count}"))
+                .collect();
+            note(format!(
+                "on_graphs_ready: {}: {moe} MoE nodes ({})",
+                template.name,
+                groups.join(", ")
+            ));
+            if let Some((layer, nodes)) = twins.iter().find(|(_, nodes)| nodes.len() > 1) {
+                let pairs: Vec<String> = nodes
+                    .iter()
+                    .map(|(kind, counts)| format!("{kind} {counts:#x}"))
+                    .collect();
+                let same = nodes.iter().all(|(_, counts)| *counts == nodes[0].1);
+                if same {
+                    shared += 1;
+                } else {
+                    split += 1;
+                }
+                note(format!(
+                    "on_graphs_ready: {}: layer {layer} twins {}",
+                    template.name,
+                    pairs.join(", ")
+                ));
+            }
+            moe_total += moe;
+        }
+        let kinds: Vec<String> = totals
+            .iter()
+            .map(|(kind, count)| format!("{kind} x{count}"))
+            .collect();
+        note(format!(
+            "on_graphs_ready: {graphs} graphs, {moe_total} MoE nodes; twins share a buffer in {shared} graphs, differ in {split}; all kinds {}",
+            kinds.join(", ")
         ));
         Ok(())
     }

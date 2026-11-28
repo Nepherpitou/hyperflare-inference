@@ -40,6 +40,7 @@ fn resident() -> Residency {
         rank: 0,
         io: None,
         plan: None,
+        maps: Vec::new(),
         counters: None,
         binding: None,
     }
