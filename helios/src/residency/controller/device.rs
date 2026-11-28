@@ -18,6 +18,11 @@ pub trait DeviceIo {
     /// A pinned host row this engine owns under `key`, at least `nbytes` long.
     fn landing(&self, key: u64, nbytes: usize) -> Result<Span>;
 
+    /// Create the copy paths now, so no tick pays for them on its first move.
+    fn warm(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Queue copies of equal-length ranges and return before they land.
     fn copy_rows_async(&self, copies: &[Copy]) -> Result<()>;
 

@@ -5,13 +5,15 @@
 
 //! What the engine's lifecycle points mean to parked-layer residency.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::layout::{Config, Place};
 use super::{invalid, note};
 use crate::hooks::{AssetsCtx, DevicesCtx, Hooks};
-use crate::residency::controller::{Binding, DeviceIo as _};
+use crate::residency::controller::{Binding, DeviceIo as _, LayerState};
+use crate::residency::io::DriverIo;
 use crate::runtime_core::driver::{Driver, Handle};
 use crate::{Failure, Result};
 
@@ -27,10 +29,23 @@ pub struct Residency {
     /// Directory the pack is served from; the policy map is written beside it.
     root: Option<PathBuf>,
     rank: usize,
+    /// The transfers, created at the device point before the payload arrives.
+    io: Option<Arc<DriverIo>>,
+    /// The plan the pack's own layout implies, adopted once the payload is loaded.
+    plan: Option<Plan>,
     counters: Option<Counters>,
     /// The controller the step points will drive; nothing ticks it until then.
     #[allow(dead_code)]
     binding: Option<Arc<Binding>>,
+}
+
+/// One plan for this rank: a layer per parked layer, and where its policy remembers.
+struct Plan {
+    layers: Vec<LayerState>,
+    /// Bytes in one move: every block of a single expert row.
+    row_bytes: u64,
+    /// File the policy reads its traffic memory from and writes it back to.
+    map_path: PathBuf,
 }
 
 /// The injected route-count accumulator: one module, one kernel, one table.
@@ -67,6 +82,8 @@ pub fn build(source: &crate::hooks::Source<'_>) -> Result<Box<dyn crate::hooks::
             config: cfg,
             root: source.root.map(std::path::Path::to_path_buf),
             rank: source.rank,
+            io: None,
+            plan: None,
             counters: None,
             binding: None,
         }))
@@ -87,21 +104,119 @@ impl Residency {
             .unwrap_or(0)
     }
 
-    /// Fail unless `place` starts inside its allocation and carries `span` bytes.
-    fn inside(&self, ctx: &AssetsCtx<'_>, layer: u32, place: &Place, span: u64) -> Result<()> {
-        let Some(&(_, bytes)) = ctx.allocations.get(&place.alloc) else {
-            return Err(invalid(format!(
-                "layer {layer}: no allocation named {}",
-                place.alloc
-            )));
-        };
-        if place.offset + span > bytes as u64 {
-            return Err(invalid(format!(
-                "layer {layer}: {} at {:#x} needs {span} bytes and runs past the {} it has",
-                place.alloc, place.offset, bytes
-            )));
+    /// Fail unless every place of the layout sits inside the allocation it names; the
+    /// number of checked places goes back for the log.
+    fn check_layout(&self, allocations: &HashMap<String, (u64, usize)>) -> Result<usize> {
+        let mut places = 0;
+        for layer in &self.config.layers {
+            inside(
+                allocations,
+                layer.layer,
+                &layer.hot_map,
+                layer.map_bytes() as u64,
+            )?;
+            places += 1;
+            for place in layer.tables() {
+                inside(allocations, layer.layer, place, place.row_bytes)?;
+                places += 1;
+            }
         }
+        Ok(places)
+    }
+
+    /// Adopt the permutation the pack materialised: read each layer's live slot map and
+    /// plan the policy from it.
+    ///
+    /// # Safety
+    /// The rank's context must be current and the payload loaded, so every place the
+    /// layout names holds the pack's bytes.
+    unsafe fn adopt(&mut self, ctx: &AssetsCtx<'_>) -> Result<()> {
+        let experts = self.experts() as u64;
+        let mut layers = Vec::with_capacity(self.config.layers.len());
+        for layout in &self.config.layers {
+            let Some(&(address, _)) = ctx.allocations.get(&layout.hot_map.alloc) else {
+                return Err(invalid(format!(
+                    "layer {}: no allocation named {}",
+                    layout.layer, layout.hot_map.alloc
+                )));
+            };
+            let mut raw = vec![0u8; layout.map_bytes()];
+            ctx.driver
+                .check("cuMemcpyDtoH(residency map)", unsafe {
+                    (ctx.driver.download)(
+                        raw.as_mut_ptr().cast(),
+                        address + layout.hot_map.offset,
+                        raw.len(),
+                    )
+                })?;
+            // The pack ships its own expert → slot map; the plan must start from that
+            // permutation, otherwise every count would be attributed to the wrong expert
+            // and the controller would reshuffle rows towards a phantom imbalance.
+            let mut order = vec![0u32; layout.experts as usize];
+            for (expert, slot) in raw.chunks_exact(4).enumerate() {
+                let slot = i32::from_le_bytes(slot.try_into().unwrap());
+                let bad = slot < 0 || slot as usize >= order.len();
+                if bad {
+                    return Err(invalid(format!(
+                        "layer {}: live map sends expert {expert} to slot {slot}",
+                        layout.layer
+                    )));
+                }
+                order[slot as usize] = expert as u32;
+            }
+            // The bank name carries its declared VRAM prefix: mixed-<index>-<bytes>.
+            let device_bytes = layout
+                .banks
+                .first()
+                .and_then(|bank| bank.alloc.rsplit('-').next())
+                .and_then(|bytes| bytes.parse::<u64>().ok())
+                .unwrap_or(0);
+            let row_bytes = layout.banks.first().map(|bank| bank.row_bytes).unwrap_or(1);
+            let slots_in_vram = (device_bytes / row_bytes.max(1)) as usize;
+            let counts = Place {
+                alloc: COUNTER_ALLOC.to_owned(),
+                offset: layout.layer as u64 * experts * 8,
+                row_bytes: 8,
+            };
+            // The captured graphs hand over the pointer tables they address rows through
+            // at the graph point; until then the layer plans without nodes to rewrite.
+            layers.push(LayerState::new(
+                layout.clone(),
+                counts,
+                slots_in_vram,
+                order,
+                Vec::new(),
+            )?);
+        }
+        if layers.is_empty() {
+            return Err(invalid("residency: layout without layers"));
+        }
+        let row_bytes = layers
+            .first()
+            .map(|state| state.layout.tables().map(|place| place.row_bytes).sum())
+            .unwrap_or(1);
+        self.plan = Some(Plan {
+            layers,
+            row_bytes,
+            map_path: self.map_path(),
+        });
         Ok(())
+    }
+
+    /// Where the policy keeps its traffic memory: one file per rank, since each rank owns
+    /// its own copy of the parked layers. Without a pack directory it lives in the
+    /// temporary directory, so a load from an archive still works.
+    fn map_path(&self) -> PathBuf {
+        self.root
+            .as_ref()
+            .map(|root| root.join(format!("residency-rank{}.map", self.rank)))
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!(
+                    "flare-residency-{}-{}.map",
+                    std::process::id(),
+                    self.rank
+                ))
+            })
     }
 
     /// Load the counter kernel and its zeroed table into this rank's context.
@@ -120,7 +235,11 @@ impl Residency {
         })?;
         let mut function = std::ptr::null_mut();
         driver.check("cuModuleGetFunction(residency_count)", unsafe {
-            (driver.function)(&mut function, module, b"residency_count\0".as_ptr().cast())
+            (driver.function)(
+                &mut function,
+                module,
+                b"residency_count\0".as_ptr().cast(),
+            )
         })?;
         let mut table = 0u64;
         driver.check("cuMemAlloc(residency counters)", unsafe {
@@ -130,7 +249,7 @@ impl Residency {
             (driver.zero)(table, 0, table_bytes)
         })?;
         note(format!(
-            "counters: {rows} rows x {experts} experts = {table_bytes} B at {table:#x}, {} layers",
+            "on_devices_ready: counters {rows} rows x {experts} experts = {table_bytes} B at {table:#x}, {} layers",
             self.config.layers.len()
         ));
         self.spawn_dumps(ctx, table, table_bytes, rows * experts);
@@ -188,95 +307,28 @@ impl Residency {
             }
         });
     }
+}
 
-    /// Build the policy over the layout the pack materialised.
-    fn prepare_binding(&self, ctx: &DevicesCtx<'_>, experts: usize) -> Result<Binding> {
-        let settings = self.config.settings.clone();
-        let io = Arc::new(crate::residency::io::DriverIo::new(
-            ctx.driver.clone(),
-            ctx.context,
-            ctx.device,
-            ctx.allocations.clone(),
-        )?);
-        let mut layers = Vec::with_capacity(self.config.layers.len());
-        for layout in &self.config.layers {
-            // The bank name carries its declared VRAM prefix: mixed-<index>-<bytes>.
-            let device_bytes = layout
-                .banks
-                .first()
-                .and_then(|bank| bank.alloc.rsplit('-').next())
-                .and_then(|bytes| bytes.parse::<u64>().ok())
-                .unwrap_or(0);
-            let row_bytes = layout.banks.first().map(|bank| bank.row_bytes).unwrap_or(1);
-            let slots_in_vram = (device_bytes / row_bytes.max(1)) as usize;
-            let counts = Place {
-                alloc: COUNTER_ALLOC.to_owned(),
-                offset: layout.layer as u64 * experts as u64 * 8,
-                row_bytes: 8,
-            };
-            // The pack ships its own expert -> slot map; the plan must start from that
-            // permutation, otherwise every count would be attributed to the wrong expert
-            // and the controller would reshuffle rows towards a phantom imbalance.
-            let map_len = layout.experts as usize * layout.hot_map.row_bytes as usize;
-            let mut raw = vec![0u8; map_len];
-            io.read(layout.hot_map.to_region(), &mut raw)?;
-            let mut order = vec![0u32; layout.experts as usize];
-            for (expert, slot) in raw.chunks_exact(4).enumerate() {
-                let slot = i32::from_le_bytes(slot.try_into().unwrap());
-                let bad = slot < 0 || slot as usize >= order.len();
-                if bad {
-                    return Err(invalid(format!(
-                        "layer {}: live map sends expert {expert} to slot {slot}",
-                        layout.layer
-                    )));
-                }
-                order[slot as usize] = expert as u32;
-            }
-            // The captured graphs hand over the pointer tables they address rows through
-            // at the next point; until then the layer plans without nodes to rewrite.
-            layers.push(crate::residency::controller::LayerState::new(
-                layout.clone(),
-                counts,
-                slots_in_vram,
-                order,
-                Vec::new(),
-            )?);
-        }
-        if layers.is_empty() {
-            return Err(invalid("residency: layout without layers"));
-        }
-        let row_bytes = layers
-            .first()
-            .map(|state| state.layout.tables().map(|place| place.row_bytes).sum())
-            .unwrap_or(1);
-        note(format!(
-            "binding: {} layers, {row_bytes} B per expert row, publish every {} steps",
-            layers.len(),
-            settings.publish_every
-        ));
-        // A map that survives a restart is the point of the policy's memory: the first
-        // production run learns the traffic, and later runs start from it. One file per
-        // rank, since each rank owns its own copy of the parked layers.
-        let map_path = self
-            .root
-            .as_ref()
-            .map(|root| root.join(format!("residency-rank{}.map", self.rank)))
-            .unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "flare-residency-{}-{}.map",
-                    std::process::id(),
-                    self.rank
-                ))
-            });
-        let controller = crate::residency::controller::Controller::new(
-            layers,
-            &settings,
-            settings.publish_every,
-            row_bytes,
-            map_path,
-        )?;
-        Ok(Binding::new(io, controller))
+/// Fail unless `place` starts inside its allocation and carries `span` bytes.
+fn inside(
+    allocations: &HashMap<String, (u64, usize)>,
+    layer: u32,
+    place: &Place,
+    span: u64,
+) -> Result<()> {
+    let Some(&(_, bytes)) = allocations.get(&place.alloc) else {
+        return Err(invalid(format!(
+            "layer {layer}: no allocation named {}",
+            place.alloc
+        )));
+    };
+    if place.offset + span > bytes as u64 {
+        return Err(invalid(format!(
+            "layer {layer}: {} at {:#x} needs {span} bytes and runs past the {} it has",
+            place.alloc, place.offset, bytes
+        )));
     }
+    Ok(())
 }
 
 impl Hooks for Residency {
@@ -284,35 +336,72 @@ impl Hooks for Residency {
         "residency"
     }
 
-    fn on_weights_loaded(&mut self, ctx: &AssetsCtx<'_>) -> Result<()> {
-        let mut places = 0;
-        for layer in &self.config.layers {
-            self.inside(ctx, layer.layer, &layer.hot_map, layer.map_bytes() as u64)?;
-            places += 1;
-            for place in layer.tables() {
-                self.inside(ctx, layer.layer, place, place.row_bytes)?;
-                places += 1;
-            }
-        }
-        note(format!(
-            "layout: {} layers, {places} places inside {} allocations",
-            self.config.layers.len(),
-            ctx.allocations.len()
-        ));
-        Ok(())
-    }
-
-    fn on_devices_ready(&mut self, ctx: &mut DevicesCtx<'_>) -> Result<()> {
+    fn on_devices_ready(&mut self, ctx: &DevicesCtx<'_>) -> Result<()> {
         let experts = self.experts();
         if experts == 0 {
             return Ok(());
         }
-        // SAFETY: the loader prepared this rank's kernels and left its context current.
+        // SAFETY: the loader allocated this rank's memory and left its context current.
         let counters = unsafe { self.load_counters(ctx, experts)? };
-        ctx.allocations
-            .insert(COUNTER_ALLOC.to_owned(), (counters.table, counters.table_bytes));
-        self.binding = Some(Arc::new(self.prepare_binding(ctx, experts)?));
+        // The transfers look names up in the model's map, plus the table this point owns.
+        let mut allocations = ctx.allocations.clone();
+        allocations.insert(
+            COUNTER_ALLOC.to_owned(),
+            (counters.table, counters.table_bytes),
+        );
+        let io = Arc::new(DriverIo::new(
+            ctx.driver.clone(),
+            ctx.context,
+            ctx.device,
+            allocations,
+        )?);
+        // Open the copy paths now, while nothing is in flight: the first tick that moves
+        // a row then pays for the move only. Landing rows are sized from the layout; a
+        // captured table that turns out wider grows the row on first use instead of
+        // reading or writing past it.
+        io.warm()?;
+        let mut landing_bytes = 0usize;
+        for layout in &self.config.layers {
+            for (block, place) in layout.tables().enumerate() {
+                let key = ((layout.layer as u64) << 16) | block as u64;
+                io.landing(key, place.row_bytes as usize)?;
+                landing_bytes += place.row_bytes as usize;
+            }
+        }
+        note(format!(
+            "on_devices_ready: copy paths ready, {} landing rows holding {landing_bytes} B",
+            self.config.layers.len() * 9
+        ));
+        self.io = Some(io);
         self.counters = Some(counters);
+        Ok(())
+    }
+
+    fn on_weights_loaded(&mut self, ctx: &AssetsCtx<'_>) -> Result<()> {
+        let places = self.check_layout(ctx.allocations)?;
+        // SAFETY: the loader loaded the payload and left this rank's context current.
+        unsafe { self.adopt(ctx)? };
+        let Some(plan) = self.plan.take() else {
+            return Err(invalid("residency: weights point without a plan"));
+        };
+        let Some(io) = self.io.take() else {
+            return Err(invalid("residency: weights point without the device side"));
+        };
+        let (layer_count, row_bytes) = (plan.layers.len(), plan.row_bytes);
+        let controller = crate::residency::controller::Controller::new(
+            plan.layers,
+            &self.config.settings,
+            self.config.settings.publish_every,
+            row_bytes,
+            plan.map_path,
+        )?;
+        self.binding = Some(Arc::new(Binding::new(io, controller)));
+        note(format!(
+            "on_weights_loaded: layout {} layers, {places} places inside {} allocations; policy {layer_count} layers, {row_bytes} B per expert row, publish every {} steps",
+            self.config.layers.len(),
+            ctx.allocations.len(),
+            self.config.settings.publish_every
+        ));
         Ok(())
     }
 
@@ -321,6 +410,10 @@ impl Hooks for Residency {
         // names the counter kernel; the rank's context is current and this owner is the
         // only one that frees the table.
         if let Some(counters) = self.counters.take() {
+            note(format!(
+                "on_shutdown: counters {:#x} freed with their module",
+                counters.table
+            ));
             unsafe {
                 (counters.driver.module_unload)(counters.module);
                 (counters.driver.free)(counters.table);

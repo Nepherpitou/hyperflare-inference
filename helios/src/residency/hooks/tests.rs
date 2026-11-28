@@ -38,6 +38,8 @@ fn resident() -> Residency {
         config: config(),
         root: None,
         rank: 0,
+        io: None,
+        plan: None,
         counters: None,
         binding: None,
     }
@@ -45,32 +47,22 @@ fn resident() -> Residency {
 
 #[test]
 fn a_layout_inside_its_allocations_passes() {
-    let mut hook = resident();
-    let allocations = allocations();
-    let ctx = AssetsCtx {
-        allocations: &allocations,
-    };
-    assert!(hook.on_weights_loaded(&ctx).is_ok());
+    let hook = resident();
+    assert!(hook.check_layout(&allocations()).is_ok());
 }
 
 #[test]
 fn an_unresolved_allocation_or_an_overrun_is_rejected() {
     let allocations = allocations();
-    let mut hook = resident();
+    let hook = resident();
 
     let mut short = allocations.clone();
     short.insert("bank".to_owned(), (0x2000u64, 24usize));
-    let ctx = AssetsCtx {
-        allocations: &short,
-    };
-    let error = hook.on_weights_loaded(&ctx).unwrap_err().to_string();
+    let error = hook.check_layout(&short).unwrap_err().to_string();
     assert!(error.contains("runs past the 24 it has"), "{error}");
 
     let mut missing = allocations.clone();
     missing.remove("aux");
-    let ctx = AssetsCtx {
-        allocations: &missing,
-    };
-    let error = hook.on_weights_loaded(&ctx).unwrap_err().to_string();
+    let error = hook.check_layout(&missing).unwrap_err().to_string();
     assert!(error.contains("no allocation named aux"), "{error}");
 }

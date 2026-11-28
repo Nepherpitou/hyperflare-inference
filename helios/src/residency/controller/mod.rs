@@ -606,6 +606,11 @@ impl Binding {
         }
     }
 
+    /// The transfers the controller drives; a hook may pre-create their paths.
+    pub fn io(&self) -> &std::sync::Arc<dyn DeviceIo + Send + Sync> {
+        &self.io
+    }
+
     /// Run one tick; returns the report when moves were considered.
     pub fn tick(&self) -> Result<Option<TickReport>> {
         let mut controller = self

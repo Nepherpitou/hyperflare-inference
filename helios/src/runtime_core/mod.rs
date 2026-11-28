@@ -857,7 +857,6 @@ impl NativeResources {
                 )?;
                 dynamic_shared.insert(function as usize, bytes as u32);
             }
-            self.run_devices_hooks()?;
             for graph in &core.graphs {
                 let mut handle = null_mut();
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
@@ -1291,35 +1290,47 @@ impl NativeResources {
         self.hooks.extend(hooks);
     }
 
-    /// Every allocation is known and no graph is captured yet.
+    /// Every allocation is known, the payload is loaded and this rank's context is
+    /// current: the layout is checked against the map, and the pack's own tables read.
     pub(crate) fn run_weights_hooks(&mut self) -> Result<()> {
         let allocations: HashMap<String, (u64, usize)> = self
             .allocations
             .iter()
             .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
             .collect();
+        // A parallel pass leaves whichever rank ran last current, and a hook reads the
+        // device through its own context.
+        self.driver.check("cuCtxSetCurrent", unsafe {
+            (self.driver.context_set)(self.context)
+        })?;
         for hook in &mut self.hooks {
             hook.on_weights_loaded(&crate::hooks::AssetsCtx {
                 allocations: &allocations,
+                driver: &self.driver,
             })?;
         }
         Ok(())
     }
 
-    /// The context is current and the kernels are prepared: a hook may build its device
-    /// side, and publish the allocations it owns.
+    /// The model's memory is allocated and this rank's context is usable; the payload is
+    /// not loaded yet, so a hook builds what the payload cannot give it.
     pub(crate) fn run_devices_hooks(&mut self) -> Result<()> {
-        let mut allocations: HashMap<String, (u64, usize)> = self
+        let allocations: HashMap<String, (u64, usize)> = self
             .allocations
             .iter()
             .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
             .collect();
+        // A parallel pass leaves whichever rank ran last current, and a hook creates its
+        // resources in its own context.
+        self.driver.check("cuCtxSetCurrent", unsafe {
+            (self.driver.context_set)(self.context)
+        })?;
         for hook in &mut self.hooks {
-            hook.on_devices_ready(&mut crate::hooks::DevicesCtx {
+            hook.on_devices_ready(&crate::hooks::DevicesCtx {
                 driver: &self.driver,
                 context: self.context,
                 device: self.device,
-                allocations: &mut allocations,
+                allocations: &allocations,
             })?;
         }
         Ok(())

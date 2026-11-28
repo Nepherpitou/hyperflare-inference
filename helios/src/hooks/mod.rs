@@ -32,14 +32,14 @@ pub trait Hooks: Send {
     /// Name for the load log.
     fn name(&self) -> &'static str;
 
-    /// The layout and this rank's allocations are known; nothing is captured yet.
-    fn on_weights_loaded(&mut self, _ctx: &AssetsCtx<'_>) -> Result<()> {
+    /// The rank's memory is allocated and its context is usable; the payload is not
+    /// loaded yet.
+    fn on_devices_ready(&mut self, _ctx: &DevicesCtx<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// Kernels are prepared and the rank's context is current; build the device side
-    /// here, so later points can drive what this one creates.
-    fn on_devices_ready(&mut self, _ctx: &mut DevicesCtx<'_>) -> Result<()> {
+    /// The payload is loaded and this rank's allocations are known.
+    fn on_weights_loaded(&mut self, _ctx: &AssetsCtx<'_>) -> Result<()> {
         Ok(())
     }
 
@@ -66,6 +66,8 @@ pub trait Hooks: Send {
 pub struct AssetsCtx<'a> {
     /// Allocation name -> (device address, bytes).
     pub allocations: &'a HashMap<String, (u64, usize)>,
+    /// The driver this rank resolved; the rank's context is current.
+    pub driver: &'a Arc<Driver>,
 }
 
 /// One kernel node of a captured graph.
@@ -125,8 +127,8 @@ pub struct DevicesCtx<'a> {
     pub context: Handle,
     /// The rank's device ordinal.
     pub device: i32,
-    /// Allocation name -> (device address, bytes); a hook adds what it allocates here.
-    pub allocations: &'a mut HashMap<String, (u64, usize)>,
+    /// Allocation name -> (device address, bytes): every allocation the model made.
+    pub allocations: &'a HashMap<String, (u64, usize)>,
 }
 
 /// A committed plan, about to be launched.

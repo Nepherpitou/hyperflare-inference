@@ -91,6 +91,7 @@ pub struct DriverIo {
     context: usize,
     /// Device the context belongs to, so the copy stream binds to the right one.
     device: i32,
+    /// Allocation name -> (device address, bytes), complete when the device point runs.
     allocs: HashMap<String, (u64, usize)>,
     staging: Staging,
     /// Copies queued for the next publish: they run on this stream while replays
@@ -198,6 +199,14 @@ impl DriverIo {
 }
 
 impl DeviceIo for DriverIo {
+    fn warm(&self) -> Result<()> {
+        // Both streams open on first use; opening them here keeps that out of the step
+        // that first moves a row.
+        let _copies = self.stream()?;
+        let _tables = self.tables_stream()?;
+        Ok(())
+    }
+
     fn landing(&self, key: u64, nbytes: usize) -> Result<Span> {
         let nbytes = nbytes.max(1);
         {

@@ -872,6 +872,11 @@ impl NativeModel {
                 gpu_bytes as f64 / (1u64 << 30) as f64,
                 host_bytes as f64 / (1u64 << 30) as f64,
             ));
+            // The memory exists and the payload is still to come: the point where a hook
+            // builds the device side it cannot get from the pack.
+            model.parallel(&cores, &files, |rank, _core, _files| {
+                rank.run_devices_hooks()
+            })?;
             let phase = progress.phase("Load weights", Some(payload_bytes));
             phase.advance_bytes(0);
             model.parallel(&cores, &files, |rank, core, path| {
@@ -884,6 +889,11 @@ impl NativeModel {
             for rank in &model.ranks {
                 rank.debug_probe()?;
             }
+            // The payload is in place: a hook adopts what the pack itself says before any
+            // kernel is prepared or any graph captured.
+            model.parallel(&cores, &files, |rank, _core, _files| {
+                rank.run_weights_hooks()
+            })?;
             let kernels = cores
                 .iter()
                 .map(|p| p.functions.len() as u64)
@@ -907,8 +917,6 @@ impl NativeModel {
                     ));
                 }
             }
-            // Every allocation exists and no graph is captured yet.
-            model.parallel(&cores, &files, |rank, _core, _files| rank.run_weights_hooks())?;
             let nodes = cores
                 .iter()
                 .flat_map(|p| &p.graphs)
