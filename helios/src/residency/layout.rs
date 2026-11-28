@@ -273,28 +273,6 @@ fn validate(layers: &[LayerLayout]) -> Result<()> {
                 )));
             }
         }
-        let bank_row = layer.banks[0].row_bytes;
-        let bank_bytes = layer
-            .banks
-            .iter()
-            .map(|bank| bank.row_bytes * layer.experts as u64)
-            .sum::<u64>();
-        let aux_bytes = layer
-            .aux
-            .iter()
-            .map(|aux| aux.row_bytes * layer.experts as u64)
-            .sum::<u64>();
-        note(format!(
-            "layer {}: {} experts, {} banks x {bank_row} B, {} scale tables, {} B of weights + {} B of scales, map {} +{}",
-            layer.layer,
-            layer.experts,
-            layer.banks.len(),
-            layer.aux.len(),
-            bank_bytes,
-            aux_bytes,
-            layer.hot_map.alloc,
-            layer.hot_map.offset
-        ));
     }
     Ok(())
 }

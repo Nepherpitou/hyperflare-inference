@@ -886,9 +886,6 @@ impl NativeModel {
                 "{:.1} GiB",
                 payload_bytes as f64 / (1u64 << 30) as f64
             ));
-            for rank in &model.ranks {
-                rank.debug_probe()?;
-            }
             // The payload is in place: a hook adopts what the pack itself says before any
             // kernel is prepared or any graph captured.
             model.parallel(&cores, &files, |rank, _core, _files| {
