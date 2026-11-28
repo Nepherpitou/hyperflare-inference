@@ -18,7 +18,7 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 
 use crate::Result;
-use crate::residency::controller::{DeviceIo, RowSwap};
+use crate::residency::controller::{Address, Copy, DeviceIo, GraphNode, Region, Rows, Span};
 use crate::runtime_core::driver::{Driver, Handle};
 
 /// Device memory larger than this never goes through the pinned staging buffer.
@@ -26,37 +26,60 @@ use crate::runtime_core::driver::{Driver, Handle};
 /// split in halves that each fit a row.
 const STAGING_BYTES: usize = 16 << 20;
 
-struct Pinned {
+/// The pinned staging arena: one buffer, addressed from both sides.
+///
+/// `cuMemHostAlloc` returns host bytes and `cuMemHostGetDevicePointer_v2` returns the
+/// device address of those same bytes, so a batched copy fills the arena through
+/// `device` and the host reads the result through `host`.
+///
+/// The arena holds one transfer at a time: its contents are valid only until the next
+/// `read`, `write`, `read_entries` or `write_entries`. Those calls therefore have to be
+/// serialized by the caller — `Binding` does it with the mutex around its controller —
+/// which is also what makes the device writes into a shared buffer sound.
+struct Staging {
     driver: Arc<Driver>,
-    ptr: *mut std::ffi::c_void,
+    host: *mut std::ffi::c_void,
+    /// Device address of the same bytes.
+    device: u64,
     nbytes: usize,
 }
 
-// SAFETY: the buffer is owned exclusively by this process and only touched while
-// holding the mutex that guards it.
-unsafe impl Send for Pinned {}
+// SAFETY: the addresses are immutable after construction and the bytes are one arena
+// the serialized controller owns.
+unsafe impl Send for Staging {}
+// SAFETY: as above; concurrent use of the arena is excluded by the caller's lock.
+unsafe impl Sync for Staging {}
 
-impl Drop for Pinned {
+impl Drop for Staging {
     fn drop(&mut self) {
-        // SAFETY: `ptr` came from cuMemHostAlloc and is freed exactly once.
-        unsafe { (self.driver.host_free)(self.ptr) };
+        // SAFETY: `host` came from cuMemHostAlloc and is freed exactly once.
+        unsafe { (self.driver.host_free)(self.host) };
     }
 }
 
-/// One device row used to rotate two rows, so a swap never leaves the device.
-struct Scratch {
+/// A landing row in pinned host memory: the device is full to the last megabyte, and
+/// the copy onto a row nothing addresses is exactly what has to stay off the step. The
+/// host allocation is device-addressable, so the pointer tables do not care where it is.
+struct Landing {
     driver: Arc<Driver>,
+    host: *mut std::ffi::c_void,
     address: u64,
     nbytes: usize,
 }
 
-// SAFETY: the address is a plain device pointer owned by this process.
-unsafe impl Send for Scratch {}
+impl Landing {
+    fn nbytes(&self) -> usize {
+        self.nbytes
+    }
+}
 
-impl Drop for Scratch {
+// SAFETY: the buffer is owned exclusively by this process and freed exactly once.
+unsafe impl Send for Landing {}
+
+impl Drop for Landing {
     fn drop(&mut self) {
-        // SAFETY: `address` came from cuMemAlloc and is freed exactly once.
-        unsafe { (self.driver.free)(self.address) };
+        // SAFETY: `host` came from cuMemHostAlloc and is freed exactly once.
+        unsafe { (self.driver.host_free)(self.host) };
     }
 }
 
@@ -66,45 +89,75 @@ pub struct DriverIo {
     /// Context handle as an integer so the IO stays `Send + Sync`; every transfer
     /// binds it before touching memory.
     context: usize,
+    /// Device the context belongs to, so the copy stream binds to the right one.
+    device: i32,
     allocs: HashMap<String, (u64, usize)>,
-    staging: Mutex<Pinned>,
-    /// Allocated on the first exchange: a row copy through host memory was the only
-    /// path that touched the device from the host side, and it cost decode throughput
-    /// long after the move finished.
-    scratch: Mutex<Option<Scratch>>,
+    staging: Staging,
+    /// Copies queued for the next publish: they run on this stream while replays
+    /// continue, so a move costs the step nothing but the flip that publishes it.
+    stream: Mutex<Option<crate::cuda::Stream>>,
+    /// Pointer-table transfers ride their own stream. They have to wait for their own
+    /// copy to land before the host decodes it, and that wait must not cover the row
+    /// copies queued on `stream`: a synchronize there would serialize the tick behind
+    /// the very transfers it is supposed to hide.
+    tables: Mutex<Option<crate::cuda::Stream>>,
+    /// One landing row per layer, in pinned host memory: the pack leaves no device row
+    /// to spare, and this row only has to be unread, not fast.
+    landings: Mutex<HashMap<u64, Landing>>,
 }
 
 impl DriverIo {
     pub fn new(
         driver: Arc<Driver>,
         context: Handle,
+        device: i32,
         allocs: HashMap<String, (u64, usize)>,
     ) -> Result<Self> {
         let mut ptr = null_mut();
+        // CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP: the buffer is both a host
+        // read target and a device address a batched copy can write into.
         driver.check("cuMemHostAlloc(residency staging)", unsafe {
-            (driver.host_allocate)(&mut ptr, STAGING_BYTES, 0)
+            (driver.host_allocate)(&mut ptr, STAGING_BYTES, 0x03)
         })?;
+        let mut arena = 0u64;
+        if let Err(error) = driver.check("cuMemHostGetDevicePointer_v2 (residency staging)", unsafe {
+            (driver.host_device)(&mut arena, ptr, 0)
+        }) {
+            // SAFETY: the allocation is not handed to anyone yet.
+            unsafe { (driver.host_free)(ptr) };
+            return Err(error);
+        }
         Ok(Self {
             driver: Arc::clone(&driver),
             context: context as usize,
+            device,
             allocs,
-            staging: Mutex::new(Pinned {
+            staging: Staging {
                 driver,
-                ptr: ptr.cast(),
+                host: ptr.cast(),
+                device: arena,
                 nbytes: STAGING_BYTES,
-            }),
-            scratch: Mutex::new(None),
+            },
+            stream: Mutex::new(None),
+            tables: Mutex::new(None),
+            landings: Mutex::new(HashMap::new()),
         })
     }
 
-    fn locate(&self, alloc: &str, offset: usize, len: usize) -> Result<u64> {
-        let Some(&(address, nbytes)) = self.allocs.get(alloc) else {
-            return Err(invalid(format!("residency io: unknown allocation {alloc}")));
+    fn locate(&self, at: Region<'_>, len: usize) -> Result<Address> {
+        let Some(&(address, nbytes)) = self.allocs.get(at.alloc) else {
+            return Err(invalid(format!(
+                "residency io: unknown allocation {}",
+                at.alloc
+            )));
         };
-        if offset + len > nbytes {
-            return Err(invalid(format!("residency io: {len} B past {alloc}")));
+        if at.at + len > nbytes {
+            return Err(invalid(format!(
+                "residency io: {len} B past {}",
+                at.alloc
+            )));
         }
-        Ok(address + offset as u64)
+        Ok(Address::at(address + at.at as u64))
     }
 
     fn bind(&self) -> Result<()> {
@@ -115,238 +168,333 @@ impl DriverIo {
     }
 }
 
-impl DeviceIo for DriverIo {
-    fn read(&self, alloc: &str, offset: usize, bytes: &mut [u8]) -> Result<()> {
-        let address = self.locate(alloc, offset, bytes.len())?;
-        self.bind()?;
-        let staging = self
-            .staging
+impl DriverIo {
+    /// The copy stream, created on first use. A non-blocking stream keeps the copies
+    /// off the context's default stream, so a replay that is already queued does not
+    /// order itself behind them.
+    fn stream(&self) -> Result<std::sync::MutexGuard<'_, Option<crate::cuda::Stream>>> {
+        let mut held = self
+            .stream
             .lock()
-            .map_err(|_| invalid("residency io: staging poisoned"))?;
+            .map_err(|_| invalid("residency io: stream poisoned"))?;
+        if held.is_none() {
+            *held = Some(crate::cuda::Stream::open(self.context, self.device)?);
+        }
+        Ok(held)
+    }
+
+    /// The stream the nine pointer tables travel on, separate from the row copies.
+    fn tables_stream(&self) -> Result<std::sync::MutexGuard<'_, Option<crate::cuda::Stream>>> {
+        let mut held = self
+            .tables
+            .lock()
+            .map_err(|_| invalid("residency io: table stream poisoned"))?;
+        if held.is_none() {
+            *held = Some(crate::cuda::Stream::open(self.context, self.device)?);
+        }
+        Ok(held)
+    }
+
+}
+
+impl DeviceIo for DriverIo {
+    fn landing(&self, key: u64, nbytes: usize) -> Result<Span> {
+        let nbytes = nbytes.max(1);
+        {
+            let held = self
+                .landings
+                .lock()
+                .map_err(|_| invalid("residency io: landings poisoned"))?;
+            if let Some(row) = held.get(&key) {
+                if row.address != 0 && row.nbytes() >= nbytes {
+                    return Ok(Span::new(Address::at(row.address), nbytes));
+                }
+            }
+        }
+        let mut host = null_mut();
+        self.bind()?;
+        // CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP: the row must be visible to
+        // the kernels through a device pointer, because that is what a pointer entry holds.
+        // SAFETY: the allocation is owned here and freed by `Landing::drop`.
+        self.driver.check("cuMemHostAlloc(residency landing)", unsafe {
+            (self.driver.host_allocate)(&mut host, nbytes, 0x03)
+        })?;
+        let mut address = 0u64;
+        // SAFETY: `host` is a live pinned allocation of this context.
+        if let Err(error) = self.driver.check("cuMemHostGetDevicePointer_v2 (residency)", unsafe {
+            (self.driver.host_device)(&mut address, host, 0)
+        }) {
+            // SAFETY: the allocation is not handed to anyone yet.
+            unsafe { (self.driver.host_free)(host) };
+            return Err(error);
+        }
+        let mut held = self
+            .landings
+            .lock()
+            .map_err(|_| invalid("residency io: landings poisoned"))?;
+        held.insert(
+            key,
+            Landing {
+                driver: Arc::clone(&self.driver),
+                host,
+                address,
+                nbytes,
+            },
+        );
+        Ok(Span::new(Address::at(address), nbytes))
+    }
+
+    fn copy_rows_async(&self, copies: &[Copy]) -> Result<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        // One driver call for the whole tick: the price of a batch grows with the
+        // entries, not with the calls, so thirty-seven rows cost one round trip instead
+        // of thirty-seven.
+        let sources: Vec<u64> = copies.iter().map(|copy| copy.from.at.raw()).collect();
+        let destinations: Vec<u64> = copies.iter().map(|copy| copy.to.at.raw()).collect();
+        let sizes: Vec<usize> = copies.iter().map(|copy| copy.from.len).collect();
+        let held = self.stream()?;
+        let stream = held
+            .as_ref()
+            .ok_or_else(|| invalid("residency io: no copy stream"))?;
+        // SAFETY: both ranges belong to this context and stay alive until the flush:
+        // the caller keeps the landing and the host row reserved.
+        unsafe { stream.copy_batch(&destinations, &sources, &sizes) }
+    }
+
+    fn flush_copies(&self) -> Result<()> {
+        let held = self
+            .stream
+            .lock()
+            .map_err(|_| invalid("residency io: stream poisoned"))?;
+        match held.as_ref() {
+            Some(stream) => stream.synchronize(),
+            None => Ok(()),
+        }
+    }
+
+    fn read_entries(&self, nodes: &[GraphNode]) -> Result<Vec<Rows>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Every node goes into the staging arena, which is device-addressable: one
+        // batched copy fills it and the host then reads the same bytes.
+        let mut sources = Vec::with_capacity(nodes.len());
+        let mut destinations = Vec::with_capacity(nodes.len());
+        let mut sizes = Vec::with_capacity(nodes.len());
+        let mut spans = Vec::with_capacity(nodes.len());
+        let mut at = 0usize;
+        for node in nodes {
+            let span = node.len_bytes();
+            if at + span > STAGING_BYTES {
+                return Err(invalid(format!(
+                    "residency io: pointer nodes need {} B, the arena holds {STAGING_BYTES}",
+                    at + span
+                )));
+            }
+            sources.push(node.base.raw());
+            destinations.push(self.staging.device + at as u64);
+            sizes.push(span);
+            spans.push(span);
+            at += span;
+        }
+        {
+            let held = self.tables_stream()?;
+            let stream = held
+                .as_ref()
+                .ok_or_else(|| invalid("residency io: no table stream"))?;
+            // SAFETY: the arena holds every span, and the tables stay alive in this context.
+            unsafe { stream.copy_batch(&destinations, &sources, &sizes)? };
+            // Only this batch is on the stream, so the wait covers the read and nothing
+            // the row copies queued on the other stream are still doing.
+            stream.synchronize()?;
+        }
+        // SAFETY: the arena is this process's pinned buffer, filled by the batch just now.
+        let arena = unsafe { std::slice::from_raw_parts(self.staging.host.cast::<u8>(), at) };
+        let mut out = Vec::with_capacity(nodes.len());
+        let mut offset = 0;
+        for (node, span) in nodes.iter().zip(spans) {
+            let flat: Vec<u64> = arena[offset..offset + span]
+                .chunks_exact(8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+                .collect();
+            out.push(Rows::from_block_major(&flat, node.experts)?);
+            offset += span;
+        }
+        Ok(out)
+    }
+
+    fn write_entries(&self, runs: &[(GraphNode, &Rows)]) -> Result<()> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let mut destinations = Vec::with_capacity(runs.len());
+        let mut sources = Vec::with_capacity(runs.len());
+        let mut sizes = Vec::with_capacity(runs.len());
+        let mut at = 0usize;
+        for (node, rows) in runs {
+            let span = node.len_bytes();
+            if rows.len() != node.experts {
+                return Err(invalid(format!(
+                    "residency io: {} pointer rows for {} experts",
+                    rows.len(),
+                    node.experts
+                )));
+            }
+            if at + span > STAGING_BYTES {
+                return Err(invalid(format!(
+                    "residency io: pointer nodes need {} B, the arena holds {STAGING_BYTES}",
+                    at + span
+                )));
+            }
+            let mut raw = Vec::with_capacity(span);
+            for value in rows.to_block_major() {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+            // SAFETY: the arena has `span` bytes left at `at`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    raw.as_ptr(),
+                    self.staging.host.cast::<u8>().add(at),
+                    span,
+                );
+            }
+            destinations.push(node.base.raw());
+            sources.push(self.staging.device + at as u64);
+            sizes.push(span);
+            at += span;
+        }
+        let held = self.tables_stream()?;
+        let stream = held
+            .as_ref()
+            .ok_or_else(|| invalid("residency io: no table stream"))?;
+        // SAFETY: the arena holds every span until the copy lands.
+        unsafe { stream.copy_batch(&destinations, &sources, &sizes)? };
+        // The next step's kernels dereference these tables, so the writes land in the
+        // tick; the wait covers this table batch only.
+        stream.synchronize()
+    }
+
+    fn write_maps(&self, maps: &[(Region<'_>, &[u8])]) -> Result<()> {
+        if maps.is_empty() {
+            return Ok(());
+        }
+        let mut targets = Vec::with_capacity(maps.len());
+        let mut sources = Vec::with_capacity(maps.len());
+        let mut sizes = Vec::with_capacity(maps.len());
+        let mut spans = Vec::with_capacity(maps.len());
+        let mut at = 0usize;
+        for (region, bytes) in maps {
+            let address = self.locate(*region, bytes.len())?;
+            if at + bytes.len() > STAGING_BYTES {
+                return Err(invalid(format!(
+                    "residency io: slot maps need {} B, the arena holds {STAGING_BYTES}",
+                    at + bytes.len()
+                )));
+            }
+            // SAFETY: the arena has room for these bytes at `at`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.staging.host.cast::<u8>().add(at),
+                    bytes.len(),
+                );
+            }
+            targets.push(address.raw());
+            sources.push(self.staging.device + at as u64);
+            sizes.push(bytes.len());
+            spans.push((at, bytes.len()));
+            at += bytes.len();
+        }
+        {
+            let held = self.tables_stream()?;
+            let stream = held
+                .as_ref()
+                .ok_or_else(|| invalid("residency io: no table stream"))?;
+            // SAFETY: the arena holds every map until the copy lands.
+            unsafe { stream.copy_batch(&targets, &sources, &sizes)? };
+            stream.synchronize()?;
+            // Read every map back into the same arena slots: the device must hold exactly
+            // the permutation the plan published.
+            let destinations: Vec<u64> = sources.clone();
+            let origins: Vec<u64> = targets.clone();
+            // SAFETY: the destinations are the arena slots the writes came from.
+            unsafe { stream.copy_batch(&destinations, &origins, &sizes)? };
+            stream.synchronize()?;
+        }
+        // SAFETY: the arena holds `at` bytes, filled by the batch just now.
+        let arena = unsafe { std::slice::from_raw_parts(self.staging.host.cast::<u8>(), at) };
+        for ((offset, len), (region, bytes)) in spans.iter().zip(maps) {
+            if &arena[*offset..*offset + *len] != *bytes {
+                return Err(invalid(format!(
+                    "residency io: slot map at {} +{} did not read back",
+                    region.alloc, region.at
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self, at: Region<'_>, bytes: &mut [u8]) -> Result<()> {
+        let address = self.locate(at, bytes.len())?;
+        self.bind()?;
         // SAFETY: both ranges are owned by this process; the destination is the
         // pinned buffer or, when the read is larger, pageable memory.
         unsafe {
-            let target = if bytes.len() <= staging.nbytes {
-                staging.ptr
+            let staged = bytes.len() <= self.staging.nbytes;
+            let target = if staged {
+                self.staging.host
             } else {
                 bytes.as_mut_ptr().cast()
             };
             self.driver.check(
                 "cuMemcpyDtoH_v2 (residency)",
-                (self.driver.download)(target, address, bytes.len()),
+                (self.driver.download)(target, address.raw(), bytes.len()),
             )?;
-            if bytes.len() <= staging.nbytes {
+            if staged {
                 std::ptr::copy_nonoverlapping(target.cast::<u8>(), bytes.as_mut_ptr(), bytes.len());
             }
         }
         Ok(())
     }
 
-    fn write(&self, alloc: &str, offset: usize, bytes: &[u8]) -> Result<()> {
-        let address = self.locate(alloc, offset, bytes.len())?;
+    fn write(&self, at: Region<'_>, bytes: &[u8]) -> Result<()> {
+        let address = self.locate(at, bytes.len())?;
         self.bind()?;
-        let staging = self
-            .staging
-            .lock()
-            .map_err(|_| invalid("residency io: staging poisoned"))?;
         // SAFETY: as above; residency runs only between replays.
         unsafe {
-            let source = if bytes.len() <= staging.nbytes {
+            let source = if bytes.len() <= self.staging.nbytes {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
-                    staging.ptr.cast::<u8>(),
+                    self.staging.host.cast::<u8>(),
                     bytes.len(),
                 );
-                staging.ptr as *const std::ffi::c_void
+                self.staging.host as *const std::ffi::c_void
             } else {
                 bytes.as_ptr().cast()
             };
             self.driver.check(
                 "cuMemcpyHtoD_v2 (residency)",
-                (self.driver.upload)(address, source, bytes.len()),
+                (self.driver.upload)(address.raw(), source, bytes.len()),
             )?;
         }
         Ok(())
     }
 
-    fn size(&self, alloc: &str) -> Option<usize> {
-        self.allocs.get(alloc).map(|(_, nbytes)| *nbytes)
-    }
-
-    fn swap_expert_pointers(&self, tables: &[u64], expert_a: u32, expert_b: u32) -> Result<()> {
-        if tables.is_empty() {
-            return Ok(());
-        }
+    fn zero(&self, at: Region<'_>, len: usize) -> Result<()> {
+        let address = self.locate(at, len)?;
         self.bind()?;
-        // The nine tables of one graph are contiguous (3072 bytes apart, 384 entries each),
-        // so one read and one write cover all of them; touching them entry by entry meant 36
-        // driver calls per move, which cost more than the row copies themselves.
-        let base = *tables.first().unwrap_or(&0);
-        let span = *tables.last().unwrap_or(&base) + 3072 - base;
-        let mut block = vec![0u8; span as usize];
-        // SAFETY: the span covers exactly the tables the caller handed over, which the graph
-        // itself dereferences, so it is mapped and writable in this context.
-        unsafe {
-            self.driver.check(
-                "cuMemcpyDtoH_v2 (residency pointers)",
-                (self.driver.download)(block.as_mut_ptr().cast(), base, span as usize),
-            )?;
-        }
-        swap_table_entries(&mut block, base, tables, expert_a, expert_b)?;
-        // SAFETY: as above; residency runs only between replays.
-        unsafe {
-            self.driver.check(
-                "cuMemcpyHtoD_v2 (residency pointers)",
-                (self.driver.upload)(base, block.as_ptr().cast(), span as usize),
-            )?;
-        }
-        Ok(())
+        // SAFETY: the range belongs to this context, like every other residency access.
+        self.driver.check("cuMemsetD8_v2 (residency counts)", unsafe {
+            (self.driver.zero)(address.raw(), 0, len)
+        })
     }
 
-    fn exchange_rows(&self, rows: &[RowSwap<'_>]) -> Result<()> {
-        self.bind()?;
-        let largest = rows.iter().map(|row| row.len).max().unwrap_or(0);
-        if largest == 0 {
-            return Ok(());
-        }
-        let mut scratch = self
-            .scratch
-            .lock()
-            .map_err(|_| invalid("residency io: scratch poisoned"))?;
-        if scratch.as_ref().is_none_or(|held| held.nbytes < largest) {
-            // Replacing the scratch frees the old one, which is a device free, so do it
-            // only when a row outgrows what is held.
-            *scratch = None;
-            let mut address = 0u64;
-            let nbytes = largest.next_power_of_two();
-            self.driver.check("cuMemAlloc(residency scratch)", unsafe {
-                (self.driver.allocate)(&mut address, nbytes)
-            })?;
-            *scratch = Some(Scratch {
-                driver: Arc::clone(&self.driver),
-                address,
-                nbytes,
-            });
-        }
-        let scratch_address = scratch.as_ref().map(|held| held.address).unwrap_or(0);
-        let staging = self
-            .staging
-            .lock()
-            .map_err(|_| invalid("residency io: staging poisoned"))?;
-        for row in rows {
-            let from_a = self.locate(row.alloc, row.from_a, row.len)?;
-            let from_b = self.locate(row.alloc, row.from_b, row.len)?;
-            // One device row rotates the pair: b -> scratch, a -> b, scratch -> a. Nothing
-            // visits host memory, so a move cannot disturb how the rows are backed.
-            //
-            // SAFETY: every range belongs to this context and residency runs only between
-            // replays, so no kernel is reading the rows mid-rotation.
-            unsafe {
-                for (to, from) in [
-                    (scratch_address, from_b),
-                    (from_b, from_a),
-                    (from_a, scratch_address),
-                ] {
-                    self.driver.check(
-                        "cuMemcpyDtoD_v2 (residency)",
-                        (self.driver.copy_device)(to, from, row.len),
-                    )?;
-                }
-                if rows.first().is_some_and(|first| std::ptr::eq(first.alloc, row.alloc)
-                    && first.from_a == row.from_a)
-                {
-                    // The row that landed in `from_a` must equal the scratch copy it came
-                    // from: a wrong offset or a stale slot shows up here, on the first
-                    // table only, because checking all nine would double the traffic of
-                    // every move.
-                    self.driver.check(
-                        "cuMemcpyDtoH_v2 (residency verify)",
-                        (self.driver.download)(staging.ptr.cast(), from_a, row.len),
-                    )?;
-                    let half = staging.nbytes / 2;
-                    if row.len <= half {
-                        self.driver.check(
-                            "cuMemcpyDtoH_v2 (residency verify)",
-                            (self.driver.download)(
-                                staging.ptr.cast::<u8>().add(half).cast(),
-                                scratch_address,
-                                row.len,
-                            ),
-                        )?;
-                        let arrived = std::slice::from_raw_parts(staging.ptr.cast::<u8>(), row.len);
-                        let expected = std::slice::from_raw_parts(
-                            staging.ptr.cast::<u8>().add(half),
-                            row.len,
-                        );
-                        if arrived != expected {
-                            return Err(invalid(format!(
-                                "residency io: {} row {} did not arrive",
-                                row.alloc, row.from_a
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 fn invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::from(message.into())
 }
 
-/// Exchange one expert pair's entries in every table of a contiguous run.
-///
-/// `base` is the address `block` starts at, so a table's slice is found by its own address
-/// minus `base`. Pure so a test proves the exchange without a device.
-pub(crate) fn swap_table_entries(
-    block: &mut [u8],
-    base: u64,
-    tables: &[u64],
-    expert_a: u32,
-    expert_b: u32,
-) -> Result<()> {
-    for &table in tables {
-        let at = (table - base) as usize;
-        let (start_a, start_b) = (at + expert_a as usize * 8, at + expert_b as usize * 8);
-        if start_b + 8 > block.len() {
-            return Err(invalid("residency io: pointer table too short"));
-        }
-        let a: [u8; 8] = block[start_a..start_a + 8].try_into().expect("eight bytes");
-        let b: [u8; 8] = block[start_b..start_b + 8].try_into().expect("eight bytes");
-        block[start_a..start_a + 8].copy_from_slice(&b);
-        block[start_b..start_b + 8].copy_from_slice(&a);
-    }
-    Ok(())
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_table_of_the_run_follows_the_pair() {
-        // Nine tables of four entries; an entry holds its expert plus a per-table tag, so a
-        // swap that misses a table or moves the wrong entry shows up immediately.
-        let tables: Vec<u64> = (0..9).map(|table| table as u64 * 3072).collect();
-        let mut block = vec![0u8; 9 * 3072];
-        for table in 0..9usize {
-            for expert in 0..4u64 {
-                let at = table * 3072 + expert as usize * 8;
-                block[at..at + 8].copy_from_slice(&(expert + table as u64 * 100).to_le_bytes());
-            }
-        }
-        swap_table_entries(&mut block, 0, &tables, 1, 3).unwrap();
-        for table in 0..9usize {
-            let read = |expert: usize| {
-                let at = table * 3072 + expert * 8;
-                u64::from_le_bytes(block[at..at + 8].try_into().unwrap())
-            };
-            assert_eq!(read(1), 3 + table as u64 * 100, "table {table} entry 1");
-            assert_eq!(read(3), 1 + table as u64 * 100, "table {table} entry 3");
-            assert_eq!(read(0), table as u64 * 100, "table {table} entry 0 untouched");
-            assert_eq!(read(2), 2 + table as u64 * 100, "table {table} entry 2 untouched");
-        }
-    }
-}

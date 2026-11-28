@@ -14,7 +14,8 @@ use serde::Deserialize;
 
 use crate::Result;
 
-use super::note;
+use super::{Slot, note};
+use crate::residency::controller::Region;
 
 /// One contiguous per-slot table: `experts` rows of `row_bytes`, or a slot map.
 #[derive(Clone, Debug, Deserialize)]
@@ -25,9 +26,14 @@ pub struct Place {
 }
 
 impl Place {
+    /// The table's first byte, name-addressed.
+    pub fn to_region(&self) -> Region<'_> {
+        Region::new(&self.alloc, self.offset as usize)
+    }
+
     /// Byte range of one slot's row inside this table.
-    pub fn row(&self, slot: usize) -> (usize, usize) {
-        let start = self.offset as usize + slot * self.row_bytes as usize;
+    pub fn row(&self, slot: Slot) -> (usize, usize) {
+        let start = self.offset as usize + slot.index() * self.row_bytes as usize;
         (start, self.row_bytes as usize)
     }
 }
@@ -328,8 +334,8 @@ mod tests {
     #[test]
     fn rows_follow_the_table_base() {
         let layer = &parse(&format!(r#"{{"layers":[{LAYER}]}}"#))[0];
-        assert_eq!(layer.banks[1].row(2), (32, 16));
-        assert_eq!(layer.aux[5].row(1), (168, 8));
+        assert_eq!(layer.banks[1].row(Slot::of(2)), (32, 16));
+        assert_eq!(layer.aux[5].row(Slot::of(1)), (168, 8));
     }
 
     #[test]

@@ -903,8 +903,8 @@ impl NativeResources {
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut records = files.records(core, &graph.resource)?;
-                // Layer whose slot map was last seen in this graph; the MoE node that
-                // follows belongs to it, so its counts land in that layer's rows.
+                // Layer whose slot map was last seen in this graph; the MoE node that follows
+                // belongs to it, so its counts land in that layer's row.
                 let mut current_layer: Option<u32> = None;
                 // Counter nodes are added only after the pack's own edges: CUDA rejects
                 // further dependency batches once extra kernel nodes are in the graph.
@@ -968,6 +968,9 @@ impl NativeResources {
                                         u64::from_le_bytes(buffer)
                                     })
                                     .collect();
+                                // The MoE node that follows a reference to a layer's slot map is
+                                // that layer's. The nine per-expert pointer tables the node carries
+                                // are not in the pack's layout, so the map is the only key.
                                 let maps: Vec<(u64, u32)> = residency
                                     .config
                                     .layers
@@ -981,6 +984,11 @@ impl NativeResources {
                                         })
                                     })
                                     .collect();
+                                // The MoE node does not carry its own slot-map pointer: the map is
+                                // referenced by a node that precedes it, so a node inherits the layer
+                                // of the last map seen in this graph. The inherited label is only
+                                // trustworthy while one MoE node follows each map reference, which is
+                                // counted per graph below and reported when it does not hold.
                                 if let Some(layer) = words.iter().find_map(|value| {
                                     maps.iter()
                                         .find(|(address, _)| address == value)
@@ -1004,24 +1012,21 @@ impl NativeResources {
                                                 == words[*start] + index as u64 * 3072
                                         })
                                     });
-                                if symbol.contains("exl3_moe_flat_kernel") && table_run.is_some() {
+                                if symbol.contains("exl3_moe_flat_kernel")
+                                    && table_run.is_some()
+                                {
                                     if let (Some(layer), Some(&counts)) = (current_layer, words.get(15))
                                     {
-                                        if let Some(start) = table_run {
-                                            let bases = words[start..start + 9].to_vec();
-                                            if !pointer_tables
-                                                .iter()
-                                                .any(|(owner, seen)| *owner == layer && *seen == bases)
-                                            {
+                                        // One map reference owns one MoE node. A graph with 38 MoE
+                                        // nodes and 37 maps has one node that references no map: it
+                                        // is the drafter, and inheriting the previous layer would merge
+                                        // its routes into that layer's row and rewrite its tables.
+                                        let claimed = pointer_tables.iter().any(|(owner, _)| *owner == layer);
+                                        if !claimed {
+                                            if let Some(start) = table_run {
+                                                let bases = words[start..start + 9].to_vec();
                                                 pointer_tables.push((layer, bases));
                                             }
-                                        }
-                                        // Diagnostics: count only the first `FLARE_RESIDENCY_COUNT_LAYERS`
-                                        // layers, so the price of one injected node can be measured.
-                                        let allowed = std::env::var("FLARE_RESIDENCY_COUNT_LAYERS")
-                                            .ok()
-                                            .and_then(|value| value.parse::<u32>().ok());
-                                        if allowed.is_none_or(|limit| layer < limit) {
                                             inject = Some((layer, counts));
                                         }
                                     }
@@ -1223,10 +1228,11 @@ impl NativeResources {
                 }
                 dependencies.finish()?;
                 records.finish()?;
-                for (dependency, layer, first) in injections {
+                for (dependency, layer, first) in &injections {
                     // Argument 15 of the flat MoE node is the routed-count vector: reading
                     // it right after the layer's MoE node keeps that layer's popularity
                     // before the shared scratch is overwritten by the next layer.
+                    let (dependency, layer, first) = (*dependency, *layer, *first);
                     let counters = &self.residency.as_ref().expect("residency prepared").counters;
                     let function = counters.function;
                     let (table, experts) = (counters.table, counters.experts as u32);
@@ -1267,7 +1273,14 @@ impl NativeResources {
                     && let Some(residency) = self.residency.as_mut()
                 {
                     for (layer, bases) in pointer_tables.drain(..) {
-                        residency.tables.entry(layer).or_default().push(bases);
+                        // The same layer appears in every graph, so one set per graph is the norm.
+                        // A layer with two MoE nodes hands over two sets per graph, and a move then
+                        // rewrites tables of a node that is not the layer's own.
+                        let sets = residency.tables.entry(layer).or_default();
+                        if sets.iter().any(|seen| *seen == bases) {
+                            continue;
+                        }
+                        sets.push(bases);
                     }
                 }
                 if std::env::var("FLARE_DEBUG_GRAPH_ARGS").is_ok() {
@@ -1293,6 +1306,25 @@ impl NativeResources {
             }
             self.functions.clear();
             driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+            if let Some(residency) = self.residency.as_ref() {
+                let mut sets: Vec<(u32, usize)> = residency
+                    .tables
+                    .iter()
+                    .map(|(layer, seen)| (*layer, seen.len()))
+                    .collect();
+                sets.sort_unstable();
+                let doubled: Vec<u32> = sets
+                    .iter()
+                    .filter(|(_, count)| *count > 1)
+                    .map(|(layer, _)| *layer)
+                    .collect();
+                crate::residency::note(format!(
+                    "pointer tables: {} layers, sets per layer {:?}..{:?}, doubled {doubled:?}",
+                    sets.len(),
+                    sets.iter().map(|(_, count)| *count).min(),
+                    sets.iter().map(|(_, count)| *count).max()
+                ));
+            }
         }
         Ok(())
     }
@@ -1485,6 +1517,7 @@ impl NativeResources {
         let io = Arc::new(crate::residency::io::DriverIo::new(
             self.driver.clone(),
             self.context,
+            self.device,
             allocs,
         )?);
         let mut layers = Vec::with_capacity(residency.config.layers.len());
@@ -1508,7 +1541,7 @@ impl NativeResources {
             // and the controller would reshuffle rows towards a phantom imbalance.
             let map_len = layout.experts as usize * layout.hot_map.row_bytes as usize;
             let mut raw = vec![0u8; map_len];
-            io.read(&layout.hot_map.alloc, layout.hot_map.offset as usize, &mut raw)?;
+            io.read(layout.hot_map.to_region(), &mut raw)?;
             let mut order = vec![0u32; layout.experts as usize];
             for (expert, slot) in raw.chunks_exact(4).enumerate() {
                 let slot = i32::from_le_bytes(slot.try_into().unwrap());
@@ -1521,45 +1554,45 @@ impl NativeResources {
                 }
                 order[slot as usize] = expert as u32;
             }
+            // Nine per-expert tables, one address per expert each: a node is one region
+            // of `EXL3_BLOCKS * experts * 8` bytes, so the bases must be exactly that
+            // far apart. The graph walk checked the same stride against 3072; here the
+            // layer's own expert count holds the tables to it.
+            let stride = layout.experts as u64 * 8;
+            let mut nodes = Vec::new();
+            for bases in residency
+                .tables
+                .get(&layout.layer)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let base = *bases
+                    .first()
+                    .ok_or_else(|| invalid("residency: pointer set without tables"))?;
+                for (index, at) in bases.iter().enumerate() {
+                    let want = base + index as u64 * stride;
+                    if *at != want {
+                        return Err(invalid(format!(
+                            "layer {}: pointer table {index} at {at:#x}, expected {want:#x}",
+                            layout.layer
+                        )));
+                    }
+                }
+                nodes.push(crate::residency::controller::GraphNode {
+                    base: crate::residency::controller::Address::at(base),
+                    experts: layout.experts as usize,
+                });
+            }
             layers.push(crate::residency::controller::LayerState::new(
                 layout.clone(),
                 counts,
                 slots_in_vram,
                 order,
-                residency
-                    .tables
-                    .get(&layout.layer)
-                    .cloned()
-                    .unwrap_or_default(),
+                nodes,
             )?);
         }
         if layers.is_empty() {
             return Ok(None);
-        }
-        // The pack's arrangement is the baseline the policy is measured against; dumping it
-        // makes the comparison a file diff instead of a guess.
-        if let Some(path) = std::env::var_os("FLARE_RESIDENCY_DUMP_MAP") {
-            let dumped: Vec<_> = layers
-                .iter()
-                .map(|state| {
-                    let count = state.layout.experts as usize;
-                    let order: Vec<u32> = (0..count)
-                        .filter_map(|slot| state.plan.expert(slot))
-                        .collect();
-                    serde_json::json!({
-                        "layer": state.layout.layer,
-                        "experts": count,
-                        "slots_in_vram": state.plan.slots_in_vram(),
-                        "order": order,
-                    })
-                })
-                .collect();
-            let body = serde_json::json!({ "layers": dumped });
-            let bytes = serde_json::to_vec(&body)
-                .map_err(|error| invalid(format!("map dump encode: {error}")))?;
-            std::fs::write(std::path::PathBuf::from(path), bytes)
-                .map_err(|error| invalid(format!("map dump write: {error}")))?;
-            crate::residency::note("dumped the device slot maps");
         }
         let row_bytes = layers
             .first()
@@ -1582,28 +1615,13 @@ impl NativeResources {
                     self.rank
                 ))
             });
-        let mut controller = crate::residency::controller::Controller::new(
+        let controller = crate::residency::controller::Controller::new(
             layers,
             &settings,
             settings.publish_every,
             row_bytes,
             map_path,
         )?;
-        // A trained map names the arrangement the previous run converged to; the device
-        // still holds the pack's, so the disagreement is repaired here, once.
-        //
-        // `FLARE_RESIDENCY_NO_RECONCILE=1` keeps the pack's arrangement: it separates the
-        // price of the trained layout from the price of the machinery itself.
-        let reconciled = if std::env::var_os("FLARE_RESIDENCY_NO_RECONCILE").is_some() {
-            0
-        } else {
-            controller.reconcile(io.as_ref())?
-        };
-        if reconciled > 0 {
-            crate::residency::note(format!(
-                "reconciled the trained map with the pack: {reconciled} row exchanges"
-            ));
-        }
         Ok(Some(Arc::new(crate::residency::controller::Binding::new(
             io, controller,
         ))))
@@ -1990,8 +2008,9 @@ impl NativeResources {
                     let mut bytes = 0usize;
                     let mut verified = 0usize;
                     for place in plan.tables() {
-                        let (source, len) = place.row(slot_a);
-                        let (target, _) = place.row(slot_b);
+                        let (source, len) =
+                            place.row(crate::residency::Slot::of(slot_a));
+                        let (target, _) = place.row(crate::residency::Slot::of(slot_b));
                         let table = std::time::Instant::now();
                         // Read both rows first: the swap is then two writes and the
                         // readback below proves the exchange byte for byte.

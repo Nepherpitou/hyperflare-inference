@@ -10,8 +10,8 @@
 //! moves plus a map rewrite — no graph capture, no allocation.
 //!
 //! This module owns the plan and its invariants. Applying a plan (device
-//! copies and map writes) belongs to the runtime, which calls [`apply_order`]
-//! and then performs the moves in the order it returns.
+//! copies and map writes) belongs to the runtime's residency controller, which
+//! lands, vacates and settles the rows a move touches.
 
 use crate::Result;
 
@@ -38,6 +38,44 @@ fn invalid(message: impl Into<String>) -> crate::Error {
 /// inferred from timing.
 pub fn note(message: impl std::fmt::Display) {
     eprintln!("[residency] {message}");
+}
+
+/// Index of a slot in a layer's slot stack.
+///
+/// A slot and a device address are both integers, and mixing them compiles: this type
+/// keeps a plan index out of anything that wants an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Slot(usize);
+
+impl Slot {
+    pub const fn of(index: usize) -> Self {
+        Self(index)
+    }
+
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// Router id of one expert: the identity a kernel routes to, as opposed to [`Slot`],
+/// the physical position the expert's rows sit in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExpertId(u32);
+
+impl ExpertId {
+    pub const fn of(id: u32) -> Self {
+        Self(id)
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for ExpertId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
 }
 
 /// One parked layer's slot assignment.
@@ -82,66 +120,26 @@ impl LayerPlan {
         self.slots_in_vram
     }
 
-    pub fn expert(&self, slot: usize) -> Option<u32> {
-        self.experts.get(slot).copied()
+    pub fn expert(&self, slot: Slot) -> Option<ExpertId> {
+        self.experts.get(slot.index()).copied().map(ExpertId::of)
     }
 
-    pub fn slot_of(&self, expert: u32) -> Option<usize> {
-        self.experts.iter().position(|&entry| entry == expert)
-    }
-
-    pub fn is_vram(&self, slot: usize) -> bool {
-        slot < self.slots_in_vram
-    }
-
-    /// Experts currently served from device memory.
-    pub fn resident(&self) -> impl Iterator<Item = u32> + '_ {
-        self.experts[..self.slots_in_vram].iter().copied()
+    pub fn slot_of(&self, expert: ExpertId) -> Option<Slot> {
+        self.experts
+            .iter()
+            .position(|&entry| entry == expert.raw())
+            .map(Slot::of)
     }
 
     /// Exchange the experts that own two slots, keeping the plan a permutation.
-    pub fn swap(&mut self, slot_a: usize, slot_b: usize) -> Result<()> {
-        if slot_a >= self.experts.len() || slot_b >= self.experts.len() {
+    pub fn swap(&mut self, slot_a: Slot, slot_b: Slot) -> Result<()> {
+        if slot_a.index() >= self.experts.len() || slot_b.index() >= self.experts.len() {
             return Err(invalid("swap slot out of range"));
         }
-        self.experts.swap(slot_a, slot_b);
+        self.experts.swap(slot_a.index(), slot_b.index());
         Ok(())
     }
 }
-
-/// One residency change: the experts at two slots trade places.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Move {
-    pub slot_a: usize,
-    pub slot_b: usize,
-}
-
-impl Move {
-    pub fn new(slot_a: usize, slot_b: usize) -> Result<Self> {
-        if slot_a == slot_b {
-            return Err(invalid("move with equal slots"));
-        }
-        Ok(Self { slot_a, slot_b })
-    }
-}
-
-/// Rank the layer's experts by mass and describe the moves that put the top
-/// `slots_in_vram` of them into device memory.
-///
-/// The result never exceeds the byte budget and never proposes a move that
-/// would not change the resident set. Ties keep the current residency, so a
-/// stable workload produces no moves.
-/// Rank the layer's experts by mass and describe the moves that put the top
-/// `slots_in_vram` of them into device memory.
-///
-/// The result never exceeds the byte budget and never proposes a move that
-/// would not change the resident set. Ties keep the current residency, so a
-/// stable workload produces no moves.
-
-
-/// Apply planned moves to the plan, refusing anything that would break the
-/// permutation or the VRAM prefix contract.
-
 
 #[cfg(test)]
 mod tests {
@@ -161,13 +159,13 @@ mod tests {
     #[test]
     fn a_swap_keeps_the_permutation() {
         let mut plan = layer(2, 4);
-        plan.swap(0, 3).unwrap();
+        plan.swap(Slot::of(0), Slot::of(3)).unwrap();
         let mut seen = vec![false; 4];
         for slot in 0..4 {
-            let expert = plan.expert(slot).unwrap() as usize;
+            let expert = plan.expert(Slot::of(slot)).unwrap().raw() as usize;
             assert!(!seen[expert]);
             seen[expert] = true;
         }
-        assert_eq!(plan.slot_of(3), Some(0));
+        assert_eq!(plan.slot_of(ExpertId::of(3)), Some(Slot::of(0)));
     }
 }

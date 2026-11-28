@@ -138,7 +138,9 @@ const EVENT_BLOCKING_SYNC: c_uint = 0x1;
 /// `CU_EVENT_DISABLE_TIMING`: the event records no timestamp.
 const EVENT_DISABLE_TIMING: c_uint = 0x2;
 
-/// Most bytes one batched copy may carry.
+/// Bytes one upload batch carries: the chunk size the offload and transport paths pack
+/// descriptors in. Not a driver limit — [`check_batch`] imposes no byte ceiling, because
+/// a move's rows are one `cuMemcpyBatchAsync` call however large they add up.
 pub const BATCH_BYTES: usize = 16 << 20;
 /// Most entries one batched copy may carry.
 pub const BATCH_ENTRIES: usize = 4096;
@@ -577,8 +579,10 @@ pub(crate) struct Stream {
 }
 
 /// Reject a batch whose arrays disagree in length, that has more than
-/// [`BATCH_ENTRIES`] entries, that carries more than [`BATCH_BYTES`], or that
-/// contains an empty entry.
+/// [`BATCH_ENTRIES`] entries, or that contains an empty entry.
+///
+/// There is no byte limit: `cuMemcpyBatchAsync` imposes none, and a move's rows add
+/// up to a few hundred megabytes, which is one call on the driver side.
 fn check_batch(destinations: &[u64], sources: &[u64], sizes: &[usize]) -> Result<()> {
     let invalid = |message: String| Error::execution(ExecutionError::State, message);
     if destinations.len() != sources.len() || sources.len() != sizes.len() {
@@ -595,17 +599,8 @@ fn check_batch(destinations: &[u64], sources: &[u64], sizes: &[usize]) -> Result
             sizes.len()
         )));
     }
-    let total = sizes
-        .iter()
-        .try_fold(0usize, |total, size| {
-            (*size > 0).then_some(())?;
-            total.checked_add(*size)
-        })
-        .ok_or_else(|| invalid("batched copy contains an empty entry or overflows".into()))?;
-    if total > BATCH_BYTES {
-        return Err(invalid(format!(
-            "batched copy carries {total} bytes; at most {BATCH_BYTES} are allowed"
-        )));
+    if sizes.iter().any(|size| *size == 0) {
+        return Err(invalid("batched copy contains an empty entry".into()));
     }
     Ok(())
 }
@@ -667,8 +662,8 @@ impl Stream {
     /// bytes each, in stream order on both sides. Every address is a device
     /// address, including the device alias of registered host memory. CPU
     /// addresses of registrations are not necessarily GPU-accessible. The batch
-    /// carries at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`]; larger batches and
-    /// empty entries are rejected. An empty batch issues nothing.
+    /// carries at most [`BATCH_ENTRIES`] entries and no byte ceiling; empty entries
+    /// are rejected. An empty batch issues nothing.
     ///
     /// # Safety
     /// Every range stays valid and, for host sources, unchanged until the
@@ -1049,10 +1044,9 @@ mod tests {
         assert!(check_batch(&full, &full, &vec![1; BATCH_ENTRIES]).is_ok());
         let over = vec![1u64; BATCH_ENTRIES + 1];
         assert!(check_batch(&over, &over, &vec![1; BATCH_ENTRIES + 1]).is_err());
-        assert!(check_batch(&[1], &[2], &[BATCH_BYTES]).is_ok());
-        assert!(check_batch(&[1], &[2], &[BATCH_BYTES + 1]).is_err());
-        assert!(check_batch(&[1, 2], &[3, 4], &[BATCH_BYTES, 1]).is_err());
-        assert!(check_batch(&[1, 2], &[3, 4], &[usize::MAX, 2]).is_err());
+        // No byte ceiling: a move's rows are one batch however large they add up.
+        assert!(check_batch(&[1], &[2], &[usize::MAX]).is_ok());
+        assert!(check_batch(&[1, 2], &[3, 4], &[usize::MAX, 2]).is_ok());
     }
 
     /// Scattered entries: device offsets ascend with odd gaps while host
@@ -1264,7 +1258,6 @@ mod tests {
             expected_b[*device..device + size].copy_from_slice(&image_a[*device..device + size]);
         }
         assert!(image_b == expected_b, "host to device batch differs");
-        assert!(unsafe { stream.copy_batch(&[b], &[a], &[BATCH_BYTES + 1]) }.is_err());
         stream.synchronize().unwrap();
 
         // Waiting on the blocking event must sleep rather than spin: queue
