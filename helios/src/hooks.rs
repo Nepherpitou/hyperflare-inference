@@ -5,125 +5,118 @@
 
 //! Lifecycle hooks for one rank's native resources.
 //!
-//! The native runtime has five points where a component has something to do that
-//! is not graph or stream mechanics: the pack's layout is known, the captured
-//! graphs are built, they are instantiated, a step starts, and a step completes.
-//! Each point is one method here, all of them no-ops by default, so a component
-//! overrides the points it needs and ignores the rest.
+//! One method per point where an integrator has work that is not graph or stream
+//! mechanics; every body is a no-op by default. Implementors are registered as
+//! `Vec<Box<dyn Hooks>>`, run in vector order, and an error aborts the point.
 //!
-//! Implementors are registered per rank as `Vec<Box<dyn Hooks>>`. The vector is
-//! the mechanism; today it holds one implementor, the residency state machine.
-//! Hooks run in vector order, and a hook that returns an error aborts the point:
-//! load fails, or the executor is poisoned for a step, exactly as if the same
-//! work had failed inline.
+//! Nothing here may name a type that belongs to an integration: the contract is
+//! sized by the engine, not by its add-ons.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::execution::GraphKind;
-use crate::residency::layout::LayerLayout;
 use crate::runtime_core::driver::{Driver, Handle};
 use crate::Result;
 
-/// One rank's lifecycle. Every method has a no-op body; see the module docs for
-/// the call points and their ordering guarantees.
+/// One rank's lifecycle.
 pub trait Hooks: Send {
-    /// Name for the load log, so a failing hook is identifiable.
+    /// Name for the load log.
     fn name(&self) -> &'static str;
 
-    /// The pack's layout and this rank's allocation map are known: every address
-    /// a hook may want to resolve is available, and nothing has been captured yet.
+    /// The layout and this rank's allocations are known; nothing is captured yet.
     fn on_weights_loaded(&mut self, _ctx: &AssetsCtx<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// Every captured graph is built with the pack's own nodes and edges, and none
-    /// is instantiated yet. Templates stay alive for the whole call, so a hook may
-    /// add nodes and edges; the pack's edges are already in place, which is what
-    /// the driver requires before extra kernel nodes join a graph.
+    /// Graphs are built and not instantiated; their templates may be edited.
     fn on_graphs_ready(&mut self, _ctx: &mut GraphsCtx<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// Every graph is instantiated and uploaded, and the streams exist: this is the
-    /// point where a hook builds the device side it will use on later steps.
+    /// Graphs are instantiated and uploaded; build the device side here.
     fn on_devices_ready(&mut self, _ctx: &DevicesCtx<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// A plan was committed and its graph is about to be launched.
+    /// A plan is committed and about to launch.
     fn on_step_start(&mut self, _ctx: &StepStart<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// A frame completed and its sidecars are decoded, before the plan returns to
-    /// the scheduler. `idle` reports whether every frame of this rank finished, so
-    /// a hook that moves device state can tell a drained pipeline from a busy one.
+    /// A frame completed, before the plan returns to the scheduler.
     fn on_step_end(&mut self, _ctx: &StepEnd<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// The executor is closing: streams are about to drain.
+    /// The executor is closing.
     fn on_shutdown(&mut self) {}
 }
 
-/// Where the pack's tables live on this rank.
+/// The addresses a hook may resolve on this rank.
 pub struct AssetsCtx<'a> {
-    /// Allocation name -> (device address, bytes). The same map the device side
-    /// resolves regions through, so a hook never re-reads the manifest.
+    /// Allocation name -> (device address, bytes).
     pub allocations: &'a HashMap<String, (u64, usize)>,
-    /// The parked layers this pack declares, in pack order.
-    pub layers: &'a [LayerLayout],
 }
 
-/// One kernel node of a captured graph, as the graph was built.
+/// One kernel node of a captured graph.
 pub struct KernelCtx<'a> {
     /// Position of the node in the graph.
     pub index: usize,
-    /// The kernel's symbol, e.g. `exl3_moe_flat_kernel`.
+    /// The kernel's symbol.
     pub symbol: &'a str,
-    /// The node's parameters, one word per pointer-sized argument.
-    pub parameters: &'a [u64],
+    /// One entry per argument: the bytes the graph stores for it.
+    pub parameters: &'a [&'a [u8]],
 }
 
-/// One captured graph: its name, every node handle, and the kernels that carry
-/// parameters a hook may need to inspect.
+/// One captured graph.
 pub struct TemplateCtx<'a> {
+    /// The graph's name.
     pub name: &'a str,
+    /// Every node handle, by position.
     pub nodes: &'a [Handle],
+    /// The kernels that carry parameters worth inspecting.
     pub kernels: &'a [KernelCtx<'a>],
 }
 
-/// Graph editing, implemented by the runtime over the driver. Kept as a trait so a
-/// hook never touches CUDA calls or the template handles' lifetime rules.
+/// Graph editing over the driver; hooks never touch CUDA calls.
 pub trait GraphEditor {
-    /// Add a kernel node to `graph` that depends on `after`, and return its handle.
+    /// Add a kernel node after `after` and return its handle.
     fn add_kernel(&mut self, graph: usize, after: Handle, kernel: Kernel) -> Result<Handle>;
 
-    /// Make `to` depend on `from` inside `graph`.
+    /// Make `to` depend on `from`.
     fn add_edge(&mut self, graph: usize, from: Handle, to: Handle) -> Result<()>;
 }
 
 /// The kernel a hook asks the editor to add.
 pub struct Kernel {
+    /// The kernel's function handle.
     pub function: Handle,
+    /// Grid dimensions.
     pub grid: [u32; 3],
+    /// Block dimensions.
     pub block: [u32; 3],
-    /// Words the kernel's arguments point at.
-    pub arguments: Vec<u64>,
+    /// One entry per argument: the bytes the driver binds for it.
+    pub arguments: Vec<Vec<u8>>,
 }
 
 /// The captured graphs, and the editor a hook may use on them.
 pub struct GraphsCtx<'a> {
+    /// Every graph, in capture order.
     pub templates: &'a [TemplateCtx<'a>],
+    /// Adds nodes and edges to a template.
     pub editor: &'a mut (dyn GraphEditor + 'a),
 }
 
 /// The instantiated device side of this rank.
 pub struct DevicesCtx<'a> {
+    /// The driver the rank resolved.
     pub driver: &'a Arc<Driver>,
+    /// The rank's CUDA context.
     pub context: Handle,
+    /// The rank's device ordinal.
     pub device: i32,
+    /// Allocation name -> (device address, bytes).
     pub allocations: &'a HashMap<String, (u64, usize)>,
 }
 
@@ -132,24 +125,29 @@ pub struct DevicesCtx<'a> {
 pub struct StepStart<'a> {
     /// The graph that will replay.
     pub graph: &'a str,
+    /// The graph's kind.
     pub kind: GraphKind,
-    /// Requests in the round, target width including the pending token, and the
-    /// drafts the round offers.
+    /// Requests in the round.
     pub batch: usize,
+    /// Target width, including the pending token.
     pub width: usize,
+    /// Drafts the round offers.
     pub drafts: usize,
+    /// The plan's fence.
     pub fence: u64,
 }
 
 /// A completed frame, with the round it rehearses.
 #[derive(Clone, Copy)]
 pub struct StepEnd<'a> {
+    /// The plan that completed.
     pub start: StepStart<'a>,
     /// True when no frame of this rank is still in flight.
     pub idle: bool,
     /// Target tokens this round emitted.
     pub tokens: u32,
-    /// Wall time from launch to completion, and the graph's own GPU time.
+    /// Wall time from launch to completion.
     pub wall_ns: u64,
+    /// The graph's own GPU time.
     pub gpu_ns: u64,
 }
