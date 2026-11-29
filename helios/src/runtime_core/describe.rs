@@ -489,8 +489,10 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             .iter()
             .filter(|a| Memory::try_from(a.memory) == Ok(memory))
             .map(|a| match memory {
-                // TP3 merged expert banks (`mixed-<i>-<device bytes>`): only the device prefix is VRAM.
-                Memory::Device => super::mixed_device_bytes_named(&a.name, a.nbytes).unwrap_or(a.nbytes),
+                // A merged expert bank (`mixed-<i>-<device bytes>`) holds only its device prefix in VRAM.
+                Memory::Device => {
+                    super::mixed_device_bytes_named(&a.name, a.nbytes).unwrap_or(a.nbytes)
+                }
                 _ => a.nbytes,
             })
             .sum()

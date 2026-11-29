@@ -1486,6 +1486,7 @@ mod tests {
                 &[0],
                 &LoadOptions::default(),
                 &StartupProgress::silent(),
+                &crate::hooks::Set::default(),
             )
         }
         .unwrap();

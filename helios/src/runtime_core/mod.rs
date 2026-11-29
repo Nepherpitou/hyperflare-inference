@@ -41,6 +41,8 @@ pub mod preparation;
 mod protection;
 mod protobuf;
 pub use protobuf::wire;
+mod stack_limit;
+pub use stack_limit::{STACK_LIMIT_ENV, parse_stack_limit};
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
     from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,
@@ -195,10 +197,49 @@ pub struct NativeResources {
     /// Largest per-thread stack requirement (bytes, kernel) among the registered kernels, read
     /// from the module images by `prepare_kernels`; consulted only under a stack-limit override.
     kernel_stack: std::result::Result<(u64, String), String>,
+    /// Lifecycle integrators, in registration order.
+    hooks: crate::hooks::HooksContainer,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
+}
+
+/// Directory of the pack being served; residency looks for `residency.json` there.
+static MODEL_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn model_root() -> Option<&'static std::path::Path> {
+    MODEL_ROOT.get().map(std::path::PathBuf::as_path)
+}
+
+/// Record the served pack's directory so the loader can find `residency.json`.
+pub fn set_model_root(path: &std::path::Path) {
+    let root = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    if MODEL_ROOT.set(root.to_path_buf()).is_ok() {
+        let path = root.join("residency.json");
+        crate::residency::note(match crate::residency::layout::load_config(&path) {
+            Ok(config) => format!(
+                "config {}: {} layers, decay {:.2}, candidates {}, publish every {}, residency on",
+                path.display(),
+                config.layers.len(),
+                config.settings.decay,
+                config.settings.candidates,
+                config.settings.publish_every
+            ),
+            Err(error) => {
+                let why = if path.is_file() {
+                    format!("unreadable: {error}")
+                } else {
+                    format!("absent: {}", path.display())
+                };
+                format!("residency off, {why}")
+            }
+        });
+    }
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -266,6 +307,20 @@ fn payload_selection(deployment: usize, rank: u32) -> crate::core::protection::S
         deployment,
         rank: Some(rank),
     }
+}
+
+/// A merged expert bank (`mixed-<index>-<device bytes>`): device bytes of a VRAM/host-NUMA allocation.
+pub(super) fn mixed_device_bytes(allocation: &format::Allocation) -> Option<usize> {
+    mixed_device_bytes_named(&allocation.name, allocation.nbytes as u64).map(|bytes| bytes as usize)
+}
+
+/// Same, from an allocation name and size (wire bundle indexes carry names, not `format::Allocation`s).
+/// A declared device prefix larger than the allocation is rejected (treated as a plain device allocation)
+/// instead of underflowing the host tail size.
+pub(super) fn mixed_device_bytes_named(name: &str, nbytes: u64) -> Option<u64> {
+    let rest = name.strip_prefix("mixed-")?;
+    let bytes: u64 = rest.rsplit_once('-')?.1.parse().ok()?;
+    (bytes <= nbytes).then_some(bytes)
 }
 
 impl NativeResources {
@@ -496,6 +551,7 @@ impl NativeResources {
                 events: HashMap::new(),
                 cache: None,
                 kernel_stack: Err("kernels are not prepared".into()),
+                hooks: crate::hooks::HooksContainer::new(),
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
                 green_partition: None,
@@ -664,10 +720,9 @@ impl NativeResources {
                 let address = if let Some(address) = allocation.address {
                     match allocation.memory {
                         Memory::Device => {
-                            // TP3 merged expert banks (`mixed-<index>-<device bytes>`): the prefix is
-                            // device memory and the rest pinned host-NUMA memory, mapped contiguously.
-                            let device_bytes =
-                                mixed_device_bytes(allocation).unwrap_or(allocation.nbytes);
+                            // A merged expert bank (`mixed-<index>-<device bytes>`) is one VA range:
+                            // the prefix is device memory and the rest pinned host-NUMA memory.
+                            let device_bytes = mixed_device_bytes(allocation).unwrap_or(allocation.nbytes);
                             let mut numa = 0;
                             if device_bytes < allocation.nbytes {
                                 driver.check(
@@ -677,11 +732,7 @@ impl NativeResources {
                             }
                             for (offset, nbytes, location) in [
                                 (0, device_bytes, Location { kind: 1, device: self.device }),
-                                (
-                                    device_bytes,
-                                    allocation.nbytes - device_bytes,
-                                    Location { kind: 3, device: numa.max(0) },
-                                ),
+                                (device_bytes, allocation.nbytes - device_bytes, Location { kind: 3, device: numa.max(0) }),
                             ] {
                                 if nbytes == 0 {
                                     continue;
@@ -698,8 +749,7 @@ impl NativeResources {
                                     "cuMemCreate",
                                     (driver.physical_create)(&mut physical, nbytes, &properties, 0),
                                 )?;
-                                let mapped =
-                                    (driver.map)(address + offset as u64, nbytes, 0, physical, 0);
+                                let mapped = (driver.map)(address + offset as u64, nbytes, 0, physical, 0);
                                 (driver.physical_release)(physical);
                                 driver.check("cuMemMap", mapped)?;
                             }
@@ -759,8 +809,8 @@ impl NativeResources {
                         mappings: if allocation.address.is_some()
                             && matches!(allocation.memory, Memory::Device)
                         {
-                            // Each half of a mixed bank is its own VMM mapping, and #286 grants
-                            // access per mapping (a zero-byte VRAM prefix maps nothing).
+                            // Each half of a merged bank is its own VMM mapping, and access is
+                            // granted per mapping (a zero-byte VRAM prefix maps nothing).
                             match mixed_device_bytes(allocation) {
                                 Some(device) if device < allocation.nbytes => [
                                     (address, device),
@@ -961,14 +1011,13 @@ impl NativeResources {
                 phase.advance(1);
             }
         }
-        self.kernel_stack = stack_limit::registered_stack_need(core.functions.iter().map(
-            |function| {
+        self.kernel_stack =
+            stack_limit::registered_stack_need(core.functions.iter().map(|function| {
                 (
                     function.symbol.as_str(),
                     stack_needs[&function.module].as_ref(),
                 )
-            },
-        ));
+            }));
         Ok(())
     }
 
@@ -1046,24 +1095,29 @@ impl NativeResources {
             } else {
                 Default::default()
             };
+            // The templates stay alive until every graph is built: a hook may still edit
+            // them, so nothing is instantiated before it has seen the whole set.
+            struct Captured {
+                handle: Handle,
+                nodes: Vec<Handle>,
+                /// Every dependency as positions and its annotation, kept so a hook can
+                /// insert a node inside an edge without changing the capture's ports.
+                edges: Vec<(u32, u32, [u8; 8])>,
+                /// Position and payload of every kernel node, in build order.
+                kernels: Vec<crate::hooks::KernelNode>,
+                peer_copies: bool,
+            }
+            let mut built: Vec<Captured> = Vec::with_capacity(core.graphs.len());
             for graph in &core.graphs {
-                let (graph_context, upload_stream, partition_sms) =
+                let (graph_context, partition_sms) =
                     if let Some(partition) = self.green_partition.as_ref() {
                         if worker_graph_name == Some(graph.name.as_str()) {
-                            (
-                                partition.worker_context,
-                                partition.worker_stream,
-                                Some(partition.worker_sm_count),
-                            )
+                            (partition.worker_context, Some(partition.worker_sm_count))
                         } else {
-                            (
-                                partition.compute_context,
-                                partition.compute_stream,
-                                Some(partition.compute_sm_count),
-                            )
+                            (partition.compute_context, Some(partition.compute_sm_count))
                         }
                     } else {
-                        (self.context, null_mut(), None)
+                        (self.context, None)
                     };
                 driver.check("cuCtxSetCurrent", (driver.context_set)(graph_context))?;
                 let mut handle = null_mut();
@@ -1071,6 +1125,9 @@ impl NativeResources {
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
                 let mut has_peer_copies = false;
+                let mut edges: Vec<(u32, u32, [u8; 8])> =
+                    Vec::with_capacity(graph.edge_count);
+                let mut kernels: Vec<crate::hooks::KernelNode> = Vec::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
                     let node = protobuf::node(records.read()?)?;
@@ -1173,6 +1230,17 @@ impl NativeResources {
                                 }
                                 driver.check("cuGraphKernelNodeSetAttribute", status)?;
                             }
+                            let symbol = core
+                                .functions
+                                .iter()
+                                .find(|entry| entry.id == *function)
+                                .map(|entry| entry.symbol.clone())
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            kernels.push(crate::hooks::KernelNode {
+                                index: nodes.len(),
+                                symbol,
+                                parameters: storage,
+                            });
                         }
                         Node::Memset {
                             destination,
@@ -1390,8 +1458,19 @@ impl NativeResources {
                     if sources.is_empty() {
                         return Ok(());
                     }
+                    let pairs: Vec<(u64, u64)> = sources
+                        .iter()
+                        .zip(destinations.iter())
+                        .map(|(source, destination)| (*source as u64, *destination as u64))
+                        .collect();
                     driver.check(
-                        "cuGraphAddDependencies_v2",
+                        &format!(
+                            "cuGraphAddDependencies_v2 for graph {} ({} edges, {} nodes, first {:?})",
+                            graph.name,
+                            sources.len(),
+                            nodes.len(),
+                            &pairs[..pairs.len().min(4)]
+                        ),
                         (driver.graph_edges)(
                             handle,
                             sources.as_ptr(),
@@ -1421,43 +1500,83 @@ impl NativeResources {
                         sources.push(nodes[edge.source]);
                         destinations.push(nodes[edge.destination]);
                         data.push(edge.data);
+                        edges.push((edge.source as u32, edge.destination as u32, edge.data));
                     }
                     add_dependencies(&mut sources, &mut destinations, &mut data)?;
                 }
                 dependencies.finish()?;
                 records.finish()?;
-                if let Some(is_spec) = deferred.is_deferred(graph.name.as_str()) {
-                    // Retain the validated CUgraph template (already pushed to `self.templates`)
-                    // and defer instantiation + upload until first launch inside `GraphExecutor`.
+                built.push(Captured {
+                    handle,
+                    nodes,
+                    edges,
+                    kernels,
+                    peer_copies: has_peer_copies,
+                });
+                phase.advance(1);
+            }
+            {
+                // The capture is already the view: a graph, its nodes, and each kernel's
+                // symbol with the bytes the graph stores for every argument.
+                let templates: Vec<crate::hooks::TemplateCtx<'_>> = built
+                    .iter()
+                    .zip(&core.graphs)
+                    .map(|(graph, spec)| crate::hooks::TemplateCtx {
+                        handle: graph.handle,
+                        name: &spec.name,
+                        nodes: &graph.nodes,
+                        edges: &graph.edges,
+                        kernels: &graph.kernels,
+                    })
+                    .collect();
+                self.hooks.each(|hook| {
+                    hook.on_graphs_ready(&mut crate::hooks::GraphsCtx {
+                        templates: &templates,
+                    })
+                })?;
+            }
+            for (graph, spec) in built.iter().zip(&core.graphs) {
+                let (graph_context, upload_stream) = match self.green_partition.as_ref() {
+                    Some(partition) if worker_graph_name == Some(spec.name.as_str()) => {
+                        (partition.worker_context, partition.worker_stream)
+                    }
+                    Some(partition) => (partition.compute_context, partition.compute_stream),
+                    None => (self.context, null_mut()),
+                };
+                driver.check("cuCtxSetCurrent", (driver.context_set)(graph_context))?;
+                if let Some(is_spec) = deferred.is_deferred(spec.name.as_str()) {
                     self.executables.push(null_mut());
                     self.lazy_templates.push(Some(crate::execution::LazyGraphTemplate {
-                        template: handle as usize,
-                        flags: graph.flags,
-                        node_count: graph.node_count,
+                        template: graph.handle as usize,
+                        flags: spec.flags,
+                        node_count: spec.node_count,
                     }));
                     self.lazy_is_spec.push(is_spec);
-                    self.names.push(graph.name.clone());
-                    self.peer_copy_graphs.push(has_peer_copies);
-                    phase.advance(1);
+                    self.names.push(spec.name.clone());
+                    self.peer_copy_graphs.push(graph.peer_copies);
                     continue;
                 }
                 let mut executable = null_mut();
                 driver.check(
                     "cuGraphInstantiateWithFlags",
-                    (driver.graph_instantiate)(&mut executable, handle, graph.flags),
+                    (driver.graph_instantiate)(&mut executable, graph.handle, spec.flags),
                 )?;
                 self.executables.push(executable);
                 self.lazy_templates.push(None);
                 self.lazy_is_spec.push(false);
-                self.names.push(graph.name.clone());
-                self.peer_copy_graphs.push(has_peer_copies);
+                self.names.push(spec.name.clone());
+                self.peer_copy_graphs.push(graph.peer_copies);
                 driver.check(
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
                 )?;
-                driver.check("cuGraphDestroy", (driver.graph_destroy)(handle))?;
-                self.templates.pop();
-                phase.advance(1);
+                if upload_stream.is_null() {
+                    driver.check("cuCtxSynchronize", (driver.context_sync)())?;
+                } else {
+                    driver.check("cuStreamSynchronize", (driver.stream_sync)(upload_stream))?;
+                }
+                driver.check("cuGraphDestroy", (driver.graph_destroy)(graph.handle))?;
+                self.templates.retain(|&handle| handle != graph.handle);
             }
             self.functions.clear();
             if let Some(partition) = self.green_partition.as_ref() {
@@ -1758,6 +1877,34 @@ impl NativeResources {
         Ok(bytes)
     }
 
+    /// Copy `len` bytes at `offset` inside a named allocation.
+    pub fn download_range(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let span = self.allocation(name)?;
+        if offset + len > span.nbytes {
+            return Err(invalid(format!(
+                "download_range {name:?}: {offset}+{len} exceeds {} bytes",
+                span.nbytes
+            )));
+        }
+        let mut bytes = vec![0u8; len];
+        // SAFETY: the range is checked against the allocation's own extent.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.driver.check(
+                "cuMemcpyDtoH_v2",
+                (self.driver.download)(
+                    bytes.as_mut_ptr().cast(),
+                    span.address as u64 + offset as u64,
+                    len,
+                ),
+            )?;
+        }
+        Ok(bytes)
+    }
+
     /// Replace allocation contents after draining replay on the owned context.
     pub fn upload(&self, name: &str, bytes: &[u8]) -> Result<()> {
         if matches!(
@@ -1784,6 +1931,88 @@ impl NativeResources {
             )?;
         }
         Ok(())
+    }
+
+    /// Diagnostic: write `bytes` at `offset` inside a named allocation.
+    pub fn upload_at(&self, name: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+        let span = self.allocation(name)?;
+        if offset + bytes.len() > span.nbytes {
+            return Err(invalid(format!(
+                "upload_at {name:?}: {offset}+{} exceeds {} bytes",
+                bytes.len(),
+                span.nbytes
+            )));
+        }
+        // SAFETY: bounds are checked against the allocation's own extent.
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            self.driver
+                .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.driver.check(
+                "cuMemcpyHtoD_v2",
+                (self.driver.upload)(
+                    span.address as u64 + offset as u64,
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Install this rank's integrators, in the order the caller wants them run.
+    pub(crate) fn attach(&mut self, hooks: crate::hooks::HooksContainer) {
+        self.hooks = hooks;
+    }
+
+    /// The integrators the executor drives at the step points.
+    pub(crate) fn hooks(&self) -> crate::hooks::HooksContainer {
+        self.hooks.clone()
+    }
+
+    /// Every allocation is known, the payload is loaded and this rank's context is
+    /// current: the layout is checked against the map, and the pack's own tables read.
+    pub(crate) fn run_weights_hooks(&mut self) -> Result<()> {
+        let allocations: HashMap<String, (u64, usize)> = self
+            .allocations
+            .iter()
+            .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
+            .collect();
+        // A parallel pass leaves whichever rank ran last current, and a hook reads the
+        // device through its own context.
+        self.driver.check("cuCtxSetCurrent", unsafe {
+            (self.driver.context_set)(self.context)
+        })?;
+        self.hooks.each(|hook| {
+            hook.on_weights_loaded(&crate::hooks::AssetsCtx {
+                allocations: &allocations,
+                driver: &self.driver,
+            })
+        })
+    }
+
+    /// The model's memory is allocated and this rank's context is usable; the payload is
+    /// not loaded yet, so a hook builds what the payload cannot give it.
+    pub(crate) fn run_devices_hooks(&mut self) -> Result<()> {
+        let allocations: HashMap<String, (u64, usize)> = self
+            .allocations
+            .iter()
+            .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
+            .collect();
+        // A parallel pass leaves whichever rank ran last current, and a hook creates its
+        // resources in its own context.
+        self.driver.check("cuCtxSetCurrent", unsafe {
+            (self.driver.context_set)(self.context)
+        })?;
+        self.hooks.each(|hook| {
+            hook.on_devices_ready(&crate::hooks::DevicesCtx {
+                driver: &self.driver,
+                context: self.context,
+                device: self.device,
+                allocations: &allocations,
+            })
+        })
     }
 }
 
@@ -1834,6 +2063,11 @@ impl NativeResources {
             if let Some(worker) = &self.persistent_worker {
                 worker.invalidate_metrics();
             }
+            // Executables are gone, so nothing still names a hook's kernels.
+            let _ = self.hooks.each(|hook| {
+                hook.on_shutdown();
+                Ok(())
+            });
             for (_, allocation) in std::mem::take(&mut self.allocations) {
                 if allocation.nbytes == 0 {
                     continue;

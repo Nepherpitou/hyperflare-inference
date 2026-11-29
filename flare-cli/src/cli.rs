@@ -1477,6 +1477,7 @@ impl ServingOptions {
         LoadOptions {
             kv_cache_limit: self.kv_cache_limit,
             memory_limit: self.memory_limit,
+            cuda_stack_limit: self.cuda_stack_limit,
             embedding_table_storage: self.embedding_table_storage,
             // Per-table storage has no CLI flag yet; Helios applies the legacy env shim at load.
             embedding_table_storage_per_table: None,
@@ -2545,6 +2546,45 @@ mod tests {
                     .load_options()
                     .embedding_table_resident_scales,
                 Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_stack_limit_parses_reaches_every_rank_and_defaults_to_the_recorded_limit() {
+        assert_eq!(
+            run(&["flare", "run", "model.safetensors"])
+                .load_options()
+                .cuda_stack_limit,
+            None
+        );
+        assert!(
+            !run(&["flare", "run", "model.safetensors"])
+                .rank_options()
+                .iter()
+                .any(|option| option.contains("stack"))
+        );
+        for flags in [vec!["--cuda-stack-limit", "256"], vec!["--cuda-stack-limit=256"]] {
+            let mut argv = vec!["flare", "run", "model.safetensors"];
+            argv.extend(flags);
+            let args = run(&argv);
+            assert_eq!(args.load_options().cuda_stack_limit, Some(256));
+            let forwarded = args.rank_options();
+            let mut peer = vec!["flare", "run", "model.safetensors"];
+            peer.extend(forwarded.iter().map(String::as_str));
+            assert_eq!(run(&peer).load_options().cuda_stack_limit, Some(256));
+        }
+        for value in ["0", "-256", "256B", "1048577", "0x100", ""] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--cuda-stack-limit",
+                    value
+                ])
+                .is_err(),
+                "{value}"
             );
         }
     }

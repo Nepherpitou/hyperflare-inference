@@ -25,6 +25,7 @@ fn load_test_model(core: &std::ffi::OsStr) -> crate::runtime_core::NativeModel {
             &[0],
             &crate::runtime_core::LoadOptions::default(),
             &crate::startup::StartupProgress::silent(),
+            &crate::hooks::Set::default(),
         )
     }
     .unwrap()

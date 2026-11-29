@@ -260,6 +260,18 @@ impl GreenCtxDriver {
         }
     }
 }
+/// `CUmemcpyAttributes`: source access order, source and destination location hints as
+/// `CUmemLocation {type, id}`, and flags.
+#[repr(C)]
+pub struct CopyAttributes {
+    pub source_order: c_int,
+    pub source_location: [c_int; 2],
+    pub destination_location: [c_int; 2],
+    pub flags: c_uint,
+}
+
+/// Copies reach the source in stream order.
+pub const SOURCE_ORDER_STREAM: c_int = 1;
 
 macro_rules! driver {
     ($($field:ident: $symbol:literal($($arg:ty),*) );* $(;)?) => {
@@ -330,9 +342,15 @@ driver! {
     stream_end_capture: "cuStreamEndCapture"(Handle, *mut Handle);
     event_create: "cuEventCreate"(*mut Handle, c_uint);
     event_record: "cuEventRecord"(Handle, Handle);
+    event_query: "cuEventQuery"(Handle);
     event_sync: "cuEventSynchronize"(Handle);
     event_destroy: "cuEventDestroy_v2"(Handle);
     download: "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
+    copy_device: "cuMemcpyDtoD_v2"(u64, u64, usize);
+    copy_device_async: "cuMemcpyDtoDAsync_v2"(u64, u64, usize, Handle);
+    memcpy_batch: "cuMemcpyBatchAsync_v2"(
+        *const u64, *const u64, *const usize, usize, *const CopyAttributes, *const usize, usize, Handle
+    );
     zero: "cuMemsetD8_v2"(u64, u8, usize);
     memset_d8_async: "cuMemsetD8Async"(u64, u8, usize, Handle);
     memset_d16_async: "cuMemsetD16Async"(u64, u16, usize, Handle);
@@ -371,6 +389,19 @@ driver! {
 }
 
 impl Driver {
+    /// Resolve a symbol the required table does not carry (diagnostics only).
+    ///
+    /// # Safety
+    /// The caller must know the symbol's signature and the calling convention;
+    /// a wrong cast is undefined behaviour when the symbol is called.
+    pub unsafe fn optional(&self, name: &str) -> Option<*const c_void> {
+        let symbol = format!("{name}\0");
+        self._library
+            .get(symbol.as_bytes())
+            .ok()
+            .map(|entry| *entry)
+    }
+
     pub fn check(&self, operation: &str, status: c_int) -> Result<()> {
         if status == 0 {
             return Ok(());

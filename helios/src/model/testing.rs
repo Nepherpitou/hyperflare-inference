@@ -388,6 +388,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         completion_token_capacity: config.completion_token_capacity,
         tuning_graphs: vec![],
         persistent_workers: vec![],
+        hooks: crate::hooks::HooksContainer::default(),
         abi_version: 6,
         context: 1,
         device: 0,

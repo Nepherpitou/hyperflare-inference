@@ -253,8 +253,9 @@ impl NativeModel {
         devices: &[i32],
         options: &LoadOptions,
         progress: &StartupProgress,
+        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
-        unsafe { Self::load_agreeing(authorized, devices, options, progress, &mut Ok) }
+        unsafe { Self::load_agreeing(authorized, devices, options, progress, &mut Ok, hooks) }
     }
 
     /// Load an accepted core from either format, sizing caches through `agree`.
@@ -267,10 +268,11 @@ impl NativeModel {
         options: &LoadOptions,
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
+        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
         match core {
             super::ModelCore::Legacy(authorized) => unsafe {
-                Self::load_agreeing(authorized, devices, options, progress, agree)
+                Self::load_agreeing(authorized, devices, options, progress, agree, hooks)
             },
             super::ModelCore::Payload(payload) => unsafe {
                 let loadable = payload.is_loadable();
@@ -283,6 +285,7 @@ impl NativeModel {
                     options,
                     progress,
                     agree,
+                    hooks,
                 )
             },
         }
@@ -360,6 +363,8 @@ impl Staged {
         devices: &[i32],
         options: &LoadOptions,
         progress: &StartupProgress,
+        agree: &mut dyn CacheAgreement,
+        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
         authorized.require_loadable()?;
         // Compatibility shim, kept at the entry of the load path: until the CLI populates
@@ -377,12 +382,39 @@ impl Staged {
             },
             _ => options.clone(),
         };
-        // The stack-limit override is resolved here once, like the shim above: the option, else
+        // Integrators are built before anything else is staged, so every phase of the
+        // load can carry one; the first point that reads device state comes later.
+        let phase = progress.phase("Initializing hooks", None);
+        let mut pending = Vec::with_capacity(devices.len());
+        let mut names = Vec::new();
+        for rank in 0..devices.len() {
+            let source = crate::hooks::Source {
+                root: crate::runtime_core::model_root(),
+                rank,
+            };
+            let built = hooks.build(&phase, &source);
+            if rank == 0 {
+                built.each(|hook| {
+                    names.push(hook.name());
+                    Ok(())
+                })?;
+            }
+            pending.push(built);
+        }
+        phase.finish(format!(
+            "Hooks [{}] loaded ({} of {})",
+            names.join(", "),
+            names.len(),
+            hooks.len(),
+        ));
+        // The stack-limit override is resolved once here: the option, else
         // FLARE_CUDA_STACK_LIMIT; later stages read only `options.cuda_stack_limit`.
+        let mut options = options.clone();
         options.cuda_stack_limit = super::stack_limit::resolve_stack_limit(
             options.cuda_stack_limit,
             std::env::var(super::STACK_LIMIT_ENV).ok().as_deref(),
         )?;
+        let options = &options;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
@@ -851,6 +883,9 @@ impl NativeModel {
                     .ranks
                     .push(NativeResources::initialize(core, *device)?);
             }
+            for (rank, built) in model.ranks.iter_mut().zip(pending) {
+                rank.attach(built);
+            }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
             for (owner, rank) in model.ranks.iter_mut().enumerate() {
                 rank.rank = owner;
@@ -1047,6 +1082,9 @@ impl NativeModel {
                 EngramBgGuard(None)
             };
 
+            model.parallel(&cores, &files, |rank, _core, _files| {
+                rank.run_devices_hooks()
+            })?;
             let phase = progress.phase("Load weights", Some(payload_bytes));
             phase.advance_bytes(0);
             model.parallel(&cores, &files, |rank, core, path| {
@@ -1056,6 +1094,9 @@ impl NativeModel {
                 "{:.1} GiB",
                 payload_bytes as f64 / (1u64 << 30) as f64
             ));
+            model.parallel(&cores, &files, |rank, _core, _files| {
+                rank.run_weights_hooks()
+            })?;
             let kernels = cores
                 .iter()
                 .map(|p| p.functions.len() as u64)
