@@ -88,6 +88,10 @@ pub struct TemplateCtx<'a> {
     pub name: &'a str,
     /// Every node handle, by position.
     pub nodes: &'a [Handle],
+    /// Every dependency as `(producer, consumer, annotation)`: the positions, and the
+    /// port/type bytes the capture stored for that edge. A hook that inserts a node
+    /// between them must repeat the annotation, or it lands on a different port.
+    pub edges: &'a [(u32, u32, [u8; 8])],
     /// The kernels, in build order, with the arguments the graph stores for each.
     pub kernels: &'a [KernelNode],
 }

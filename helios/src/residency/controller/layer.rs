@@ -15,21 +15,14 @@ pub struct LayerState {
     pub layout: LayerLayout,
     pub plan: LayerPlan,
     pub counts: Place,
-    /// Per captured graph, the node whose nine pointer tables the MoE kernel
-    /// dereferences. Every graph that can replay this layer needs its entries moved
-    /// along with the rows.
+    /// Per captured graph, the node whose nine tables name this layer's rows.
     pub tables: Vec<GraphNode>,
-    /// The host rows no pointer names, block by block: where a move parks its victim.
-    /// The first move takes the engine's landing rows; afterwards the rows an incoming
-    /// expert leaves behind at its settle become the next free rows.
+    /// The host rows no pointer names, block by block.
     pub free: Option<[Span; EXL3_BLOCKS]>,
 }
 
 impl LayerState {
-    /// Build from a layout and the layer's live slot map.
-    ///
-    /// `order[slot] = expert` must be the permutation the model is actually using;
-    /// deriving it from the counters requires the real mapping, not an invented one.
+    /// Build from a layout and the layer's live slot map: `order[slot] = expert`.
     pub fn new(
         layout: LayerLayout,
         counts: Place,
@@ -53,11 +46,8 @@ impl LayerState {
     }
 }
 
-/// Outcome of one tick, for logging and metrics.
-///
-/// The split names what the tick waited for: the counters read, the previous publish's
-/// rows, the pointer tables, this publish's rows, and the policy plus the moves it
-/// started. Their sum is `elapsed`.
+/// Outcome of one tick, with the time each part of it took: the counters read, the
+/// drain, the pointer tables, the row copies, the moves started, and their sum.
 #[derive(Clone, Debug, Default)]
 pub struct TickReport {
     pub step: u64,

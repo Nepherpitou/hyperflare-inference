@@ -2,13 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Step-boundary residency: turn routed-expert counts into expert moves.
-//!
-//! One tick reads each parked layer's per-expert counts (the injected kernel already
-//! sums them), hands the window to the production policy (`expert-residency`), and
-//! performs the row moves it asks for. A move spans two publishes after the tick that
-//! starts it — vacate the victim's slot onto the layer's free host rows, then settle
-//! the incoming rows into the freed slot — and every pointer flip happens after a
-//! flush, so a replay never reads a row a copy is still writing.
 
 mod counters;
 mod device;
@@ -27,16 +20,16 @@ use crate::residency::{ExpertId, Slot, note};
 
 use moves::{Point, capture, point, write_maps};
 
-/// One of the two publishes a move spans after the tick that started it.
+/// One of the two publishes a move spans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// The victim's rows are being copied to the layer's free host rows.
+    /// The victim's rows are being vacated.
     Vacate,
-    /// The incoming rows are being copied into the device slot the victim left.
+    /// The incoming rows are settling.
     Settle,
 }
 
-/// One move between the publish that starts it and the publish that finishes it.
+/// One move in flight.
 #[derive(Clone, Debug)]
 struct Flow {
     expert: ExpertId,
@@ -45,38 +38,29 @@ struct Flow {
     host_slot: Slot,
     device_slot: Slot,
     graphs: Vec<GraphMove>,
-    /// The host rows this move writes: the victim's destination now, and the incoming
-    /// expert's old rows once it settles.
+    /// The host rows this move writes.
     free: [Span; EXL3_BLOCKS],
     phase: Phase,
 }
 
-/// Moves a layer may hold while one is in flight. The policy approves at most one per
-/// layer per publish, so this only absorbs the two publishes a move now spans.
+/// Moves a layer may hold while one is in flight.
 const QUEUE_ROWS: usize = 8;
 
 /// The residency controller: one per rank, driven at step boundaries.
-///
-/// The decision mathematics is the production crate `expert-residency`: the same
-/// policy the vllm engine loads as `expert_residency.so` (weighted scores, the
-/// price of a row copy, the row budget, the margin, and the candidate/victim
-/// pairing). This module owns only what the crate deliberately does not: reading
-/// the routed counts off the device, the byte moves, and the slot map.
 pub struct Controller {
     layers: Vec<LayerState>,
     policy: expert_residency::Residency,
     publish_every: u64,
     steps: u64,
-    /// Publishes that moved at least one row; the map is written back every few.
+    /// Publishes that moved at least one row.
     publishes: u64,
-    /// Whole-run totals, printed once when the engine drops the controller: rows
-    /// moved, bytes copied and the publishes that moved nothing.
+    /// Whole-run totals, printed when the controller drops.
     total_moves: u64,
     total_bytes: u64,
     quiet: u64,
-    /// Per layer, the move whose copies are running behind the replays.
+    /// Per layer, the move in flight.
     flows: Vec<Option<Flow>>,
-    /// Moves the policy approved while their layer was still mid-move.
+    /// Moves approved while their layer was still mid-move.
     queue: Vec<Vec<expert_residency::Move>>,
 }
 
@@ -99,7 +83,7 @@ impl Drop for Controller {
 }
 
 impl Controller {
-    /// Build the policy for these layers and adopt the layout the pack materialised.
+    /// Build the policy for these layers.
     pub fn new(
         mut layers: Vec<LayerState>,
         settings: &crate::residency::layout::Settings,
@@ -147,9 +131,7 @@ impl Controller {
         };
         let mut policy = expert_residency::Residency::new(config)
             .map_err(|error| invalid(format!("residency policy: {error}")))?;
-        // The pack's own slot map is the only starting arrangement: the engine adopts it and
-        // then follows the traffic. Nothing is carried between runs, so no load-time exchange
-        // can make one session slower than the next.
+        // Adopt the pack's slot map as the starting arrangement.
         for (index, state) in layers.iter_mut().enumerate() {
             let residents: Vec<u32> = (0..state.plan.slots_in_vram())
                 .filter_map(|slot| state.plan.expert(Slot::of(slot)))
@@ -174,12 +156,7 @@ impl Controller {
         })
     }
 
-    /// Begin one move: add the victim's rows to the tick's batch and return `Some`, or
-    /// `None` while the layer is mid-move. The tick counts the bytes it queues.
-    ///
-    /// The copies are queued, not waited for: they land behind the replays of this
-    /// publication, so the step pays for neither copy, only for the flips that publish
-    /// them at the next ticks.
+    /// Begin one move for a layer.
     fn start(
         &mut self,
         index: usize,
@@ -207,12 +184,8 @@ impl Controller {
             invalid(format!("layer {}: expert {expert} has no slot", step.layer))
         })?;
         if device_slot.index() >= state.plan.slots_in_vram() {
-            // The victim already lives on the host: nothing to take over.
             return Ok(None);
         }
-        // Two experts in adjacent slots give every pointer block its stride, and the
-        // addresses of the incoming expert and of the victim are read out of the blocks
-        // themselves: their order and their stride are the graph's, not the layout's.
         let e0 = state.plan.expert(Slot::of(0));
         let e1 = state.plan.expert(Slot::of(1));
         let (Some(e0), Some(e1)) = (e0, e1) else {
@@ -226,17 +199,11 @@ impl Controller {
                 state.tables.len()
             )));
         }
-        // The row width comes from two experts adjacent in the tables, so the free rows
-        // are allocated at the width the pack actually uses.
         let first = entries
             .first()
             .ok_or_else(|| invalid(format!("layer {layer}: no captured graph")))?;
         let (_, sizes) = capture(first, expert, e0, e1)?;
-        // The layer's free host rows: nothing addresses them, so the victim's bytes can
-        // land there while every replay keeps reading its own rows. The first move takes
-        // the rows the engine owns under `landing`; afterwards each move inherits the
-        // rows its incoming expert leaves behind at the settle, so the layer reuses one
-        // row for every move it ever makes.
+        // The layer's free host rows.
         let free = match state.free {
             Some(free) => free,
             None => {
@@ -251,9 +218,6 @@ impl Controller {
         };
         let mut graphs = Vec::with_capacity(state.tables.len());
         let mut copies: Vec<Copy> = Vec::new();
-        // One read of every graph's blocks: the caller reads the nodes of every move it
-        // is about to start in a single batch, and the incoming and the victim are
-        // decoded from the same entries.
         for (node, rows) in state.tables.iter().zip(entries.iter()) {
             let (incoming, _) = capture(rows, expert, e0, e1)?;
             let victim_rows = capture(rows, victim, e0, e1)?.0;
@@ -266,8 +230,7 @@ impl Controller {
                 victim: victim_rows,
             });
         }
-        // Every captured graph points at the same rows, so the same copy arrives once per
-        // graph: run each pair once. The caller queues the whole tick's rows in one batch.
+        // Every captured graph points at the same rows: each pair once.
         copies.sort_unstable();
         copies.dedup();
         queue.extend(copies);
@@ -281,8 +244,6 @@ impl Controller {
             free,
             phase: Phase::Vacate,
         });
-        // The tick accounts the bytes from its own batch; the move only reports that it
-        // started.
         Ok(Some(0))
     }
 
@@ -294,7 +255,22 @@ impl Controller {
         &self.layers
     }
 
-    /// Called after a replayed step completed; moves happen only on publish steps.
+    /// Adopt the captured graphs' pointer tables, one list per plan layer.
+    pub fn attach_tables(&mut self, tables: Vec<Vec<GraphNode>>) -> Result<()> {
+        if tables.len() != self.layers.len() {
+            return Err(invalid(format!(
+                "residency tables: {} layers for {} planned",
+                tables.len(),
+                self.layers.len()
+            )));
+        }
+        for (state, nodes) in self.layers.iter_mut().zip(tables) {
+            state.tables = nodes;
+        }
+        Ok(())
+    }
+
+    /// Called after a replayed step completed.
     pub fn tick(&mut self, io: &dyn DeviceIo) -> Result<Option<TickReport>> {
         self.steps += 1;
         if self.steps % self.publish_every != 0 {
@@ -306,8 +282,7 @@ impl Controller {
             layers: self.layers.len(),
             ..TickReport::default()
         };
-        // Fold this window's routed counts into the policy's weighted scores. Reading
-        // the counters is also the end of their window.
+        // Fold this window's counts into the policy.
         let audit = std::env::var_os("FLARE_COUNT_STATS").is_some() && self.publishes == 0;
         let dump_path = std::env::var_os("FLARE_COUNT_DUMP");
         let mut dumped: Vec<Vec<f32>> = Vec::new();
@@ -315,8 +290,6 @@ impl Controller {
         let mut worst_miss = 0.0f64;
         let counts = self.read_counts(io)?;
         let counts_at = self.counter_span()?.0.at;
-        // One parse for the whole table: a ticket used to rebuild 37 `Vec<f32>` and run
-        // fourteen thousand conversions, and the policy only needs slices of them.
         let flat: Vec<f32> = counts
             .chunks_exact(8)
             .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()).max(0) as f32)
@@ -380,11 +353,7 @@ impl Controller {
         }
         self.policy.note_step();
         report.counters = started.elapsed();
-        // A move now spans two publishes. The copies of one half run on the copy
-        // stream while the replays of that publication execute, so the step pays for
-        // the flip and nothing else. Nothing reads a landing row, and the host slot a
-        // victim takes over was vacated by a flip at least one publish ago, so neither
-        // copy can race a replay that still needs the bytes.
+        // Flush the previous publish's copies.
         let mut applied = 0usize;
         let mut copied = 0usize;
         let drain_at = std::time::Instant::now();
@@ -393,16 +362,11 @@ impl Controller {
         }
         report.drain = drain_at.elapsed();
         let tables_at = std::time::Instant::now();
-        // Every layer's phase patch travels as one read and one write: the tables are
-        // nine entries per expert per graph, and the price is the round trip, not the
-        // entries, so the tick pays for two driver calls whichever layers are in flight.
         self.point_phases(io)?;
         report.tables = tables_at.elapsed();
         let copies_at = std::time::Instant::now();
-        // Every row this tick moves, queued as one batch: a batch costs one driver round
-        // trip whatever it carries, and one call per layer made the tick pay for thirty.
+        // Every row this tick moves, in one batch.
         let mut queue: Vec<Copy> = Vec::new();
-        // The layers that settle here publish their maps together, after the swaps.
         let mut settled: Vec<usize> = Vec::new();
         for index in 0..self.layers.len() {
             let Some(flow) = self.flows[index].take() else {
@@ -410,8 +374,6 @@ impl Controller {
             };
             match flow.phase {
                 Phase::Vacate => {
-                    // The victim's bytes are on the free rows now: it names them there,
-                    // which frees the device slot for the incoming expert.
                     queue.extend(
                         flow.graphs
                             .iter()
@@ -427,9 +389,6 @@ impl Controller {
                     self.flows[index] = Some(Flow { phase: Phase::Settle, ..flow });
                 }
                 Phase::Settle => {
-                    // The incoming rows are in the device slot: the expert names it now,
-                    // and the plan hands the slots over. The rows it just left are the
-                    // layer's free rows for the next move: nothing addresses them.
                     self.layers[index]
                         .plan
                         .swap(flow.host_slot, flow.device_slot)?;
@@ -446,9 +405,7 @@ impl Controller {
         write_maps(io, &published)?;
         report.copies = copies_at.elapsed();
         let starts_at = std::time::Instant::now();
-        // Only a layer whose last move has been published can take the next one; the
-        // rest wait in `queue` instead of being dropped, so an approved move is never
-        // lost and its ticket is never left hanging.
+        // A layer mid-move queues its next move instead of dropping it.
         let planned: Vec<expert_residency::Move> = self.policy.rebalance().to_vec();
         let mut starting: Vec<Option<expert_residency::Move>> =
             (0..self.layers.len()).map(|_| None).collect();
@@ -474,8 +431,7 @@ impl Controller {
             }
             starting[index] = self.queue[index].pop();
         }
-        // One read for every move about to start: the incoming and the victim are
-        // decoded from the same entries, and the batch costs a round trip, not a layer.
+        // One read for every move about to start.
         let mut nodes: Vec<GraphNode> = Vec::new();
         for (index, step) in starting.iter().enumerate() {
             if step.is_some() {
@@ -500,8 +456,7 @@ impl Controller {
                 None => self.queue[index].push(step),
             }
         }
-        // The tick's whole row traffic — the phases above and the moves started here —
-        // leaves in one batch, so thirty layers cost one driver round trip.
+        // The tick's whole row traffic leaves in one batch.
         queue.sort_unstable();
         queue.dedup();
         copied += queue.iter().map(|copy| 2 * copy.from.len).sum::<usize>();
@@ -545,12 +500,7 @@ impl Controller {
         Ok(Some(report))
     }
 
-    /// Point every in-flight expert at the rows its phase's copies have already landed.
-    ///
-    /// A tick may hold flows in different phases, so each flow names its own target: the
-    /// free host rows once the victim's bytes are there, the device slot once the
-    /// incoming bytes are. Every one of them goes into the same batch, because a batch
-    /// costs one round trip whatever it covers.
+    /// Point every in-flight expert at the rows its phase's copies landed.
     fn point_phases(&self, io: &dyn DeviceIo) -> Result<()> {
         let mut points: Vec<Point<'_>> = Vec::new();
         for flow in self.flows.iter().flatten() {
@@ -574,12 +524,8 @@ impl Controller {
     }
 }
 
-/// One graph's share of a move: where the two experts' rows live and where the landing
-/// rows are, one span per pointer block.
-///
-/// The nine blocks carry no marker of their order and their stride is the tensor's,
-/// not the layout's (`data_ptr + e * step`), so every address here is read from the
-/// block itself or kept from the block that held it: nothing is recomputed.
+/// One graph's share of a move: the two experts' rows and the landing rows, one span
+/// per pointer block.
 #[derive(Clone, Debug)]
 struct GraphMove {
     node: GraphNode,
@@ -587,44 +533,6 @@ struct GraphMove {
     incoming: [Span; EXL3_BLOCKS],
     /// The victim's rows: its device rows.
     victim: [Span; EXL3_BLOCKS],
-}
-
-/// Shared handle the replay path ticks between graphs.
-///
-/// The controller borrows the device through `DeviceIo`, so the executor needs no
-/// CUDA knowledge of its own: it only reports that a graph completed.
-pub struct Binding {
-    io: std::sync::Arc<dyn DeviceIo + Send + Sync>,
-    controller: std::sync::Mutex<Controller>,
-}
-
-impl Binding {
-    pub fn new(io: std::sync::Arc<dyn DeviceIo + Send + Sync>, controller: Controller) -> Self {
-        Self {
-            io,
-            controller: std::sync::Mutex::new(controller),
-        }
-    }
-
-    /// The transfers the controller drives; a hook may pre-create their paths.
-    pub fn io(&self) -> &std::sync::Arc<dyn DeviceIo + Send + Sync> {
-        &self.io
-    }
-
-    /// Run one tick; returns the report when moves were considered.
-    pub fn tick(&self) -> Result<Option<TickReport>> {
-        let mut controller = self
-            .controller
-            .lock()
-            .map_err(|_| invalid("residency controller lock poisoned"))?;
-        controller.tick(self.io.as_ref())
-    }
-}
-
-impl std::fmt::Debug for Binding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ResidencyBinding")
-    }
 }
 
 fn invalid(message: impl Into<String>) -> crate::Error {

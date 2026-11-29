@@ -1,17 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Expert residency planning for parked MoE banks.
-//!
-//! A parked layer keeps its experts in one mixed allocation: slots
-//! `[0, slots_in_vram)` are device-backed and the rest are host-backed. The
-//! router id → slot map (`hot_map` in the recipe) is the only thing that
-//! decides which expert is served from VRAM, so residency changes are data
-//! moves plus a map rewrite — no graph capture, no allocation.
-//!
-//! This module owns the plan and its invariants. Applying a plan (device
-//! copies and map writes) belongs to the runtime's residency controller, which
-//! lands, vacates and settles the rows a move touches.
+//! Expert residency for parked MoE banks: the slot plan, its expert ids, and the log
+//! line every residency action writes.
 
 use crate::Result;
 
@@ -35,18 +26,11 @@ fn invalid(message: impl Into<String>) -> crate::Error {
 }
 
 /// One line of residency diagnostics on the engine's stderr.
-///
-/// Every residency action logs what it touched, how much it moved and how long it
-/// took, so a stalled or silent move is visible in the engine log rather than
-/// inferred from timing.
 pub fn note(message: impl std::fmt::Display) {
     eprintln!("[residency] {message}");
 }
 
 /// Index of a slot in a layer's slot stack.
-///
-/// A slot and a device address are both integers, and mixing them compiles: this type
-/// keeps a plan index out of anything that wants an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Slot(usize);
 
@@ -60,8 +44,7 @@ impl Slot {
     }
 }
 
-/// Router id of one expert: the identity a kernel routes to, as opposed to [`Slot`],
-/// the physical position the expert's rows sit in.
+/// Router id of one expert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExpertId(u32);
 
@@ -134,7 +117,7 @@ impl LayerPlan {
             .map(Slot::of)
     }
 
-    /// Exchange the experts that own two slots, keeping the plan a permutation.
+    /// Exchange the experts of two slots.
     pub fn swap(&mut self, slot_a: Slot, slot_b: Slot) -> Result<()> {
         if slot_a.index() >= self.experts.len() || slot_b.index() >= self.experts.len() {
             return Err(invalid("swap slot out of range"));

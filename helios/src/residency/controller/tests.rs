@@ -1,36 +1,33 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The controller against an in-memory device: the same phases the card runs.
+//! The controller against an in-memory device.
 
 use super::*;
 use crate::residency::layout::{LayerLayout, Place};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// An in-memory device: every allocation sits at its own base address, so the
-/// controller's address-level protocol — landing rows, batched copies, pointer
-/// tables — runs the way it does on the card.
+/// An in-memory device: every allocation sits at its own base address.
 #[derive(Default)]
 struct Fake {
     buffers: RefCell<HashMap<String, Vec<u8>>>,
     bases: RefCell<HashMap<String, u64>>,
     next_base: std::cell::Cell<u64>,
-    /// Table batches, and the largest one: one call per tick, not per layer.
+    /// Table batches, and the largest one.
     reads: std::cell::Cell<usize>,
     writes: std::cell::Cell<usize>,
     widest: std::cell::Cell<usize>,
-    /// Row batches, and the rows they carried: two per move, no host-to-host phase.
+    /// Row batches, and the rows they carried.
     batches: std::cell::Cell<usize>,
     rows: std::cell::Cell<usize>,
-    /// Map batches: one per settle tick, whatever the layer count.
+    /// Map batches.
     maps: std::cell::Cell<usize>,
 }
 
 impl Fake {
     fn alloc(&self, name: &str, bytes: usize) -> u64 {
-        // Bases start clear of zero and stay far apart, so an address outside every
-        // buffer fails loudly instead of landing in a neighbour.
+        // Bases start clear of zero and stay far apart.
         let base = self.next_base.get().max(0x10_0000);
         self.next_base.set(base + bytes as u64 + 0x10_0000);
         self.bases.borrow_mut().insert(name.into(), base);
@@ -165,8 +162,7 @@ impl DeviceIo for Fake {
     fn flush_copies(&self) -> Result<()> {
         Ok(())
     }
-    /// The harness has no arena and no driver, so a batch is a loop over the runs: the
-    /// single call and the staging buffer belong to the card.
+    /// A batch is a loop over the runs: the harness has no arena.
     fn read_entries(&self, nodes: &[GraphNode]) -> Result<Vec<Rows>> {
         self.reads.set(self.reads.get() + 1);
         self.widest.set(self.widest.get().max(nodes.len()));
@@ -202,8 +198,7 @@ impl DeviceIo for Fake {
 
 const MAP_OFFSET: usize = 4096;
 
-/// One layer's layout. Layers past the first get their own allocations: two layers in
-/// one bank need distinct offsets, and the harness has none to give them.
+/// One layer's layout, with its own allocations after the first layer.
 fn layout_at(layer: u32, experts: u32) -> LayerLayout {
     let name = |base: &str| {
         if layer == 0 {
@@ -244,9 +239,7 @@ fn setup(experts: u32, slots_in_vram: usize) -> (Fake, Controller) {
 fn setup_layers(count: u32, experts: u32, slots_in_vram: usize) -> (Fake, Controller) {
     let fake = Fake::default();
     let mut layers = Vec::with_capacity(count as usize);
-    // One counter table for every layer, rows back to back, as the injected kernels
-    // write them.
-    // One extra cell per row: the tests pass a sentinel past the last expert.
+    // One counter table for every layer, rows back to back, one extra cell each.
     fake.alloc("counts", count as usize * (experts as usize + 1) * 8);
     for index in 0..count {
         let layer = layout_at(index, experts);
@@ -270,9 +263,7 @@ fn setup_layers(count: u32, experts: u32, slots_in_vram: usize) -> (Fake, Contro
             map.extend_from_slice(&slot.to_le_bytes());
         }
         fake.write_at(&arena, MAP_OFFSET, &map);
-        // One graph's nine pointer tables, back to back: every expert points at its
-        // own row of that block, which is what the pack's tables hold before the first
-        // move.
+        // One graph's nine pointer tables, back to back.
         let pointers_name = format!("pointers-{index}");
         let pointers = fake.alloc(&pointers_name, 9 * experts as usize * 8);
         let mut tables = Vec::with_capacity(9 * experts as usize * 8);
@@ -340,9 +331,7 @@ fn a_skewed_layer_promotes_the_hottest_cold_expert() {
     let (fake, mut controller) = setup(4, 1);
     // Slot 0 holds expert 0; expert 3 is routed 100 times, everyone else once.
     set_counts(&fake, &controller.layers[0], &[1, 1, 1, 100, 0]);
-    // One move spans three publications: the tick queues the victim's rows onto the
-    // free host rows, the next flips the victim there and queues the incoming rows, the
-    // third publishes the swap.
+    // One move spans three publications.
     for _ in 0..2 {
         assert_eq!(controller.tick(&fake).unwrap().unwrap().moves, 0);
     }
@@ -357,8 +346,7 @@ fn a_skewed_layer_promotes_the_hottest_cold_expert() {
     assert_eq!(entries[3], 0, "expert 3 should own slot 0: {entries:?}");
     let mut row = [0u8; 16];
     fake.read(Region::new("bank-0", 0), &mut row).unwrap();
-    // The fake fills every bank row with `seed + slot + byte`, so slot 3's first
-    // byte is 0x40 + 3.
+    // The fake fills every bank row with `seed + slot + byte`.
     assert_eq!(row[0], 0x40u8.wrapping_add(3), "slot 0 must hold slot 3's bytes");
 }
 
@@ -385,9 +373,7 @@ fn a_move_queues_two_row_transfers() {
     for _ in 0..3 {
         controller.tick(&fake).unwrap().unwrap();
     }
-    // The start queues the victim's rows onto the free rows, the vacate queues the
-    // incoming rows into the slot, and the settle moves no bytes: the move copies each
-    // block exactly twice, and neither copy is host memory to host memory.
+    // A move copies each block twice, never host to host.
     assert_eq!(fake.batches.get(), 2, "two row batches per move");
     assert_eq!(fake.rows.get(), 2 * EXL3_BLOCKS, "two transfers per block");
 }
@@ -405,8 +391,7 @@ fn counts_older_than_the_publish_period_are_ignored() {
     let (fake, mut controller) = setup(4, 2);
     controller.publish_every = 3;
     set_counts(&fake, &controller.layers[0], &[1, 1, 1, 100, 0]);
-    // Only every third step is a publish: the two steps between them read nothing,
-    // so a window is never counted twice.
+    // Only every third step is a publish.
     for _ in 0..2 {
         assert!(controller.tick(&fake).unwrap().is_none());
         assert!(controller.tick(&fake).unwrap().is_none());

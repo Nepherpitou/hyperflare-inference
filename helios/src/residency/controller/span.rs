@@ -2,20 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Device addresses, ranges and copies.
-//!
-//! The residency speaks in addresses: a row lives at an address whatever backs it, and
-//! a copy is two ranges of equal length. A [`Region`] is the other half of the
-//! vocabulary — where something lives *by name*, the way the pack's layout states it,
-//! before [`DeviceIo`](super::DeviceIo) resolves the name to an address.
 
 use super::invalid;
 use crate::Result;
 
 /// Bytes that start at one offset of one allocation, named the way the layout names it.
-///
-/// The length is never part of a region: a read takes it from the buffer it fills, a
-/// write from the bytes it copies, so the same region serves a whole table and one row
-/// of it.
 #[derive(Clone, Copy, Debug)]
 pub struct Region<'a> {
     pub alloc: &'a str,
@@ -28,8 +19,7 @@ impl<'a> Region<'a> {
     }
 }
 
-/// An address in the device's unified space: one number covers VRAM and the host rows
-/// the pack maps into it.
+/// An address in the device's unified space: VRAM or a mapped host row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address(u64);
 

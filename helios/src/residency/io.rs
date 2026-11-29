@@ -1,17 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Name-addressed device IO for the residency controller.
-//!
-//! The controller speaks in allocation names exactly as the pack does
-//! (`mixed-3-761266176`, `device-116`); resolving those names to addresses and
-//! moving bytes is this module's job. Every transfer runs between replays, so a
-//! replay can never observe a half-moved slot.
-//!
-//! Transfers stage through one pinned host buffer: `cuMemcpyDtoH`/`HtoD` against
-//! pageable memory costs an extra staging copy and fence, which dominated a
-//! 2.2 MB row move. Both copies are blocking calls, so no explicit context
-//! synchronisation is needed between them.
+//! Name-addressed device IO for the residency controller: transfers stage through one
+//! pinned host buffer.
 
 use std::collections::HashMap;
 use std::ptr::null_mut;
@@ -21,21 +12,11 @@ use crate::Result;
 use crate::residency::controller::{Address, Copy, DeviceIo, GraphNode, Region, Rows, Span};
 use crate::runtime_core::driver::{Driver, Handle};
 
-/// Device memory larger than this never goes through the pinned staging buffer.
-/// One bank row is 2.2 MB and an exchange holds two of them, so the buffer is
-/// split in halves that each fit a row.
+/// Transfers larger than this skip the staging buffer.
 const STAGING_BYTES: usize = 16 << 20;
 
-/// The pinned staging arena: one buffer, addressed from both sides.
-///
-/// `cuMemHostAlloc` returns host bytes and `cuMemHostGetDevicePointer_v2` returns the
-/// device address of those same bytes, so a batched copy fills the arena through
-/// `device` and the host reads the result through `host`.
-///
-/// The arena holds one transfer at a time: its contents are valid only until the next
-/// `read`, `write`, `read_entries` or `write_entries`. Those calls therefore have to be
-/// serialized by the caller — `Binding` does it with the mutex around its controller —
-/// which is also what makes the device writes into a shared buffer sound.
+/// The pinned staging arena: one buffer, addressed from both sides, holding one transfer
+/// at a time.
 struct Staging {
     driver: Arc<Driver>,
     host: *mut std::ffi::c_void,
@@ -44,10 +25,9 @@ struct Staging {
     nbytes: usize,
 }
 
-// SAFETY: the addresses are immutable after construction and the bytes are one arena
-// the serialized controller owns.
+// SAFETY: the addresses are immutable after construction and the caller serializes use.
 unsafe impl Send for Staging {}
-// SAFETY: as above; concurrent use of the arena is excluded by the caller's lock.
+// SAFETY: as above.
 unsafe impl Sync for Staging {}
 
 impl Drop for Staging {
@@ -57,9 +37,7 @@ impl Drop for Staging {
     }
 }
 
-/// A landing row in pinned host memory: the device is full to the last megabyte, and
-/// the copy onto a row nothing addresses is exactly what has to stay off the step. The
-/// host allocation is device-addressable, so the pointer tables do not care where it is.
+/// A landing row in pinned host memory.
 struct Landing {
     driver: Arc<Driver>,
     host: *mut std::ffi::c_void,
@@ -86,24 +64,18 @@ impl Drop for Landing {
 /// Resolves allocation names and copies against the owning CUDA context.
 pub struct DriverIo {
     driver: Arc<Driver>,
-    /// Context handle as an integer so the IO stays `Send + Sync`; every transfer
-    /// binds it before touching memory.
+    /// Context handle as an integer, so the IO stays `Send + Sync`.
     context: usize,
-    /// Device the context belongs to, so the copy stream binds to the right one.
+    /// Device the context belongs to.
     device: i32,
-    /// Allocation name -> (device address, bytes), complete when the device point runs.
+    /// Allocation name -> (device address, bytes).
     allocs: HashMap<String, (u64, usize)>,
     staging: Staging,
-    /// Copies queued for the next publish: they run on this stream while replays
-    /// continue, so a move costs the step nothing but the flip that publishes it.
+    /// Copies queued for the next publish.
     stream: Mutex<Option<crate::cuda::Stream>>,
-    /// Pointer-table transfers ride their own stream. They have to wait for their own
-    /// copy to land before the host decodes it, and that wait must not cover the row
-    /// copies queued on `stream`: a synchronize there would serialize the tick behind
-    /// the very transfers it is supposed to hide.
+    /// Pointer-table transfers ride their own stream.
     tables: Mutex<Option<crate::cuda::Stream>>,
-    /// One landing row per layer, in pinned host memory: the pack leaves no device row
-    /// to spare, and this row only has to be unread, not fast.
+    /// One landing row per layer, in pinned host memory.
     landings: Mutex<HashMap<u64, Landing>>,
 }
 
@@ -115,8 +87,6 @@ impl DriverIo {
         allocs: HashMap<String, (u64, usize)>,
     ) -> Result<Self> {
         let mut ptr = null_mut();
-        // CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP: the buffer is both a host
-        // read target and a device address a batched copy can write into.
         driver.check("cuMemHostAlloc(residency staging)", unsafe {
             (driver.host_allocate)(&mut ptr, STAGING_BYTES, 0x03)
         })?;
@@ -170,9 +140,7 @@ impl DriverIo {
 }
 
 impl DriverIo {
-    /// The copy stream, created on first use. A non-blocking stream keeps the copies
-    /// off the context's default stream, so a replay that is already queued does not
-    /// order itself behind them.
+    /// The copy stream, created on first use.
     fn stream(&self) -> Result<std::sync::MutexGuard<'_, Option<crate::cuda::Stream>>> {
         let mut held = self
             .stream
@@ -200,8 +168,6 @@ impl DriverIo {
 
 impl DeviceIo for DriverIo {
     fn warm(&self) -> Result<()> {
-        // Both streams open on first use; opening them here keeps that out of the step
-        // that first moves a row.
         let _copies = self.stream()?;
         let _tables = self.tables_stream()?;
         Ok(())
@@ -222,8 +188,6 @@ impl DeviceIo for DriverIo {
         }
         let mut host = null_mut();
         self.bind()?;
-        // CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP: the row must be visible to
-        // the kernels through a device pointer, because that is what a pointer entry holds.
         // SAFETY: the allocation is owned here and freed by `Landing::drop`.
         self.driver.check("cuMemHostAlloc(residency landing)", unsafe {
             (self.driver.host_allocate)(&mut host, nbytes, 0x03)
@@ -257,9 +221,6 @@ impl DeviceIo for DriverIo {
         if copies.is_empty() {
             return Ok(());
         }
-        // One driver call for the whole tick: the price of a batch grows with the
-        // entries, not with the calls, so thirty-seven rows cost one round trip instead
-        // of thirty-seven.
         let sources: Vec<u64> = copies.iter().map(|copy| copy.from.at.raw()).collect();
         let destinations: Vec<u64> = copies.iter().map(|copy| copy.to.at.raw()).collect();
         let sizes: Vec<usize> = copies.iter().map(|copy| copy.from.len).collect();
@@ -287,8 +248,6 @@ impl DeviceIo for DriverIo {
         if nodes.is_empty() {
             return Ok(Vec::new());
         }
-        // Every node goes into the staging arena, which is device-addressable: one
-        // batched copy fills it and the host then reads the same bytes.
         let mut sources = Vec::with_capacity(nodes.len());
         let mut destinations = Vec::with_capacity(nodes.len());
         let mut sizes = Vec::with_capacity(nodes.len());
@@ -315,8 +274,7 @@ impl DeviceIo for DriverIo {
                 .ok_or_else(|| invalid("residency io: no table stream"))?;
             // SAFETY: the arena holds every span, and the tables stay alive in this context.
             unsafe { stream.copy_batch(&destinations, &sources, &sizes)? };
-            // Only this batch is on the stream, so the wait covers the read and nothing
-            // the row copies queued on the other stream are still doing.
+            // Only this batch is on the table stream.
             stream.synchronize()?;
         }
         // SAFETY: the arena is this process's pinned buffer, filled by the batch just now.
@@ -380,8 +338,6 @@ impl DeviceIo for DriverIo {
             .ok_or_else(|| invalid("residency io: no table stream"))?;
         // SAFETY: the arena holds every span until the copy lands.
         unsafe { stream.copy_batch(&destinations, &sources, &sizes)? };
-        // The next step's kernels dereference these tables, so the writes land in the
-        // tick; the wait covers this table batch only.
         stream.synchronize()
     }
 
@@ -424,8 +380,7 @@ impl DeviceIo for DriverIo {
             // SAFETY: the arena holds every map until the copy lands.
             unsafe { stream.copy_batch(&targets, &sources, &sizes)? };
             stream.synchronize()?;
-            // Read every map back into the same arena slots: the device must hold exactly
-            // the permutation the plan published.
+            // Read every map back into the same arena slots.
             let destinations: Vec<u64> = sources.clone();
             let origins: Vec<u64> = targets.clone();
             // SAFETY: the destinations are the arena slots the writes came from.
@@ -448,8 +403,7 @@ impl DeviceIo for DriverIo {
     fn read(&self, at: Region<'_>, bytes: &mut [u8]) -> Result<()> {
         let address = self.locate(at, bytes.len())?;
         self.bind()?;
-        // SAFETY: both ranges are owned by this process; the destination is the
-        // pinned buffer or, when the read is larger, pageable memory.
+        // SAFETY: both ranges are owned by this process.
         unsafe {
             let staged = bytes.len() <= self.staging.nbytes;
             let target = if staged {

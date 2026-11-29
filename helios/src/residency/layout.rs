@@ -2,11 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pack-derived layer layout: where a parked layer's expert rows and slot map live.
-//!
-//! The pack carries no tensor names, but its initializers record, per layer payload,
-//! every destination range: the three trellis banks (one allocation each), the six
-//! `suh`/`svh` tables inside the core arena, and — in the initial-state payload — the
-//! layer's `hot_map`. `layout.json` is that join, produced once from the rank body.
 
 use std::path::Path;
 
@@ -45,7 +40,7 @@ pub struct LayerLayout {
     pub experts: u32,
     /// `hot_map`: int32 per expert, expert id → slot.
     pub hot_map: Place,
-    /// Trellis weight banks (device prefix + host tail in one allocation).
+    /// Trellis weight banks.
     pub banks: Vec<Place>,
     /// `suh`/`svh` tables, one contiguous run of `experts` rows each.
     pub aux: Vec<Place>,
@@ -97,13 +92,7 @@ struct LayoutFile {
     layers: Vec<LayerLayout>,
 }
 
-/// Residency policy knobs, i.e. the production policy of `residency-rs`.
-///
-/// Defaults are the tuned production values: a score horizon of 25 publishes
-/// (`decay 0.96`), a copy that earns itself back over `2/(1-decay)` publishes, a
-/// two-sigma margin on the weighted counts, and a row budget that grows with the
-/// measured miss. `publish_every` is the only engine-side number: how many decode
-/// steps pass between two policy steps.
+/// Residency policy knobs.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_publish_every")]
@@ -126,8 +115,7 @@ pub struct Settings {
     pub miss_c: f32,
     #[serde(default = "default_stage_rows")]
     pub stage_rows: usize,
-    /// `link` divides a copy's price by the free bandwidth, `miss` lowers it as the
-    /// miss grows; the vllm production runs used `miss`.
+    /// How a copy's price is measured: `link` or `miss`.
     #[serde(default = "default_price")]
     pub price: String,
 }
@@ -194,7 +182,7 @@ impl Default for Settings {
     }
 }
 
-/// A parsed residency configuration: what to move and how often.
+/// A parsed residency configuration.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub settings: Settings,
@@ -265,7 +253,6 @@ fn validate(layers: &[LayerLayout]) -> Result<()> {
                     layer.layer, place.alloc
                 )));
             }
-            // Keep the table inside what a single bank can address.
             if place.row_bytes.saturating_mul(rows) > (1 << 40) {
                 return Err(invalid(format!(
                     "layout layer {}: {} row of {} bytes is implausible",

@@ -861,6 +861,9 @@ impl NativeResources {
             struct Captured {
                 handle: Handle,
                 nodes: Vec<Handle>,
+                /// Every dependency as positions and its annotation, kept so a hook can
+                /// insert a node inside an edge without changing the capture's ports.
+                edges: Vec<(u32, u32, [u8; 8])>,
                 /// Position and payload of every kernel node, in build order.
                 kernels: Vec<crate::hooks::KernelNode>,
             }
@@ -870,6 +873,8 @@ impl NativeResources {
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
                 self.templates.push(handle);
                 let mut nodes = Vec::with_capacity(graph.node_count);
+                let mut edges: Vec<(u32, u32, [u8; 8])> =
+                    Vec::with_capacity(graph.edge_count);
                 let mut kernels: Vec<crate::hooks::KernelNode> = Vec::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
@@ -1113,6 +1118,7 @@ impl NativeResources {
                         sources.push(nodes[edge.source]);
                         destinations.push(nodes[edge.destination]);
                         data.push(edge.data);
+                        edges.push((edge.source as u32, edge.destination as u32, edge.data));
                     }
                     add_dependencies(&mut sources, &mut destinations, &mut data)?;
                 }
@@ -1121,6 +1127,7 @@ impl NativeResources {
                 built.push(Captured {
                     handle,
                     nodes,
+                    edges,
                     kernels,
                 });
                 phase.advance(1);
@@ -1135,6 +1142,7 @@ impl NativeResources {
                         handle: graph.handle,
                         name: &spec.name,
                         nodes: &graph.nodes,
+                        edges: &graph.edges,
                         kernels: &graph.kernels,
                     })
                     .collect();

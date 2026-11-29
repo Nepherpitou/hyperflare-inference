@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! The counter table: one span over every parked layer, read once and cleared once.
+//! The counter table: one span over every parked layer.
 
 use super::{Controller, DeviceIo, Region, invalid};
 use crate::Result;
@@ -9,11 +9,6 @@ use crate::Result;
 impl Controller {
     /// The counter rows of every parked layer as one span: allocation, first byte,
     /// length.
-    ///
-    /// The injected kernel adds to `table[layer * experts]`, so the rows of the parked
-    /// layers are adjacent and never interleaved. One transfer over the whole span
-    /// costs the driver latency once instead of once per layer, which was the entire
-    /// counters column of a tick.
     pub(super) fn counter_span(&self) -> Result<(Region<'_>, usize)> {
         let first = self
             .layers()

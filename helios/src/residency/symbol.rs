@@ -2,17 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Where the routed-count vector sits in a kernel's argument list.
-//!
-//! The pack ships several instantiations of the flat MoE kernel, and their
-//! parameter lists differ: one has an extra `void*` before the count vector, so a
-//! fixed index would read an activation buffer and turn the counters into noise.
-//! The mangled symbol states the true list; the count vector is the one
-//! `const int64_t*` (`PKl`) parameter.
 
 /// Index of the `const int64_t*` parameter, i.e. the routed-count vector.
-///
-/// Returns `None` for symbols that do not carry one, so a kernel without counts
-/// is never mistaken for the MoE body.
 pub fn counts_argument(symbol: &str) -> Option<usize> {
     let body = parameters(symbol)?;
     let types = tokenize(body)?;
@@ -22,8 +13,6 @@ pub fn counts_argument(symbol: &str) -> Option<usize> {
 /// The parameter-type substring of an Itanium-mangled function symbol.
 fn parameters(symbol: &str) -> Option<&str> {
     let mangled = symbol.strip_prefix("_Z")?;
-    // Templates close with `E`; the return type follows, then the parameters.
-    // Without templates the name is length-prefixed and parameters follow it.
     if let Some(end) = mangled.rfind("EE") {
         let rest = &mangled[end + 2..];
         let rest = rest.strip_prefix('v').unwrap_or(rest);
@@ -39,22 +28,19 @@ fn parameters(symbol: &str) -> Option<&str> {
     Some(rest.strip_prefix('v').unwrap_or(rest))
 }
 
-/// Split a parameter list into one entry per parameter, spelled as its prefix run
-/// plus its base type code.
+/// Split a parameter list into one entry per parameter.
 fn tokenize(parameters: &str) -> Option<Vec<String>> {
     let bytes = parameters.as_bytes();
     let mut types = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
         let start = index;
-        // Pointer, reference, const and volatile qualifiers wrap the base type.
         while index < bytes.len() && matches!(bytes[index], b'P' | b'K' | b'R' | b'O' | b'V') {
             index += 1;
         }
         let base = *bytes.get(index)?;
         match base {
             b'S' => {
-                // Substitution: `S_`, or `S<seq>_` with a base-36 sequence.
                 index += 1;
                 while index < bytes.len() && bytes[index].is_ascii_alphanumeric() {
                     index += 1;
@@ -73,7 +59,6 @@ fn tokenize(parameters: &str) -> Option<Vec<String>> {
                 index += 1;
             }
             b'A' => {
-                // Array: A<dimension>_<element type>.
                 index += 1;
                 while bytes.get(index).is_some_and(|c| c.is_ascii_digit()) {
                     index += 1;
@@ -85,7 +70,6 @@ fn tokenize(parameters: &str) -> Option<Vec<String>> {
                 continue;
             }
             b'F' | b'M' => {
-                // Function or member pointer: keep the qualifiers with the base.
                 index += 1;
             }
             b'A'..=b'Z' | b'a'..=b'z' => index += 1,

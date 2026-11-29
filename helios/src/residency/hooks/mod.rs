@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::layout::{Config, Place};
+use super::symbol;
 use super::{invalid, note};
 use crate::hooks::{AssetsCtx, DevicesCtx, Hooks};
-use crate::residency::controller::{Binding, DeviceIo as _, LayerState};
+use crate::residency::controller::{Address, Controller, DeviceIo as _, GraphNode, LayerState};
 use crate::residency::io::DriverIo;
-use crate::runtime_core::driver::{Driver, Handle};
+use crate::runtime_core::driver::{Driver, Handle, KernelParams};
 use crate::{Failure, Result};
 
 /// Rows in the injected counter table: one per parked layer.
@@ -26,39 +27,38 @@ const COUNTER_ALLOC: &str = "residency.counters";
 /// The integrator the engine registers for this rank.
 pub struct Residency {
     config: Arc<Config>,
-    /// Directory the pack is served from; the policy map is written beside it.
+    /// Directory the pack is served from.
     root: Option<PathBuf>,
     rank: usize,
-    /// The transfers, created at the device point before the payload arrives.
+    /// The transfers, created at the device point.
     io: Option<Arc<DriverIo>>,
-    /// The plan the pack's own layout implies, adopted once the payload is loaded.
+    /// The plan the pack's layout implies.
     plan: Option<Plan>,
-    /// Where every layer's live slot map sits, so a graph node can be recognised by the
-    /// addresses its arguments carry.
+    /// Where every layer's live slot map sits.
     maps: Vec<(u64, u32)>,
     counters: Option<Counters>,
-    /// The controller the step points will drive; nothing ticks it until then.
-    #[allow(dead_code)]
-    binding: Option<Arc<Binding>>,
+    /// The policy and its byte moves, built at the weights point.
+    controller: Option<Controller>,
+    /// The argument block of every injected counter node.
+    params: Vec<Box<[u8; 24]>>,
 }
 
-/// One plan for this rank: a layer per parked layer, and where its policy remembers.
+/// One plan for this rank.
 struct Plan {
     layers: Vec<LayerState>,
-    /// Bytes in one move: every block of a single expert row.
+    /// Bytes in one move.
     row_bytes: u64,
-    /// File the policy reads its traffic memory from and writes it back to.
+    /// File the policy keeps its traffic memory in.
     map_path: PathBuf,
 }
 
-/// The injected route-count accumulator: one module, one kernel, one table.
+/// The injected route-count accumulator.
 struct Counters {
     driver: Arc<Driver>,
     module: Handle,
     table: u64,
     table_bytes: usize,
-    /// The counter kernel; the graph point launches it once that point exists.
-    #[allow(dead_code)]
+    /// The counter kernel the graph point launches behind every MoE node.
     function: Handle,
 }
 
@@ -66,8 +66,7 @@ struct Counters {
 // them serializes every use; nothing here dereferences them on its own.
 unsafe impl Send for Counters {}
 
-/// Build this rank's integrator from the layout the pack ships; a pack without one
-/// refuses the factory, and the load runs without residency.
+/// Build this rank's integrator from the layout the pack ships.
 pub fn build(source: &crate::hooks::Source<'_>) -> Result<Box<dyn crate::hooks::Hooks>> {
     let config = match source.root {
         Some(root) => {
@@ -89,7 +88,8 @@ pub fn build(source: &crate::hooks::Source<'_>) -> Result<Box<dyn crate::hooks::
             plan: None,
             maps: Vec::new(),
             counters: None,
-            binding: None,
+            controller: None,
+            params: Vec::new(),
         }))
     } else {
         Err(crate::Error::Admission(crate::AdmissionError::Feature(
@@ -108,8 +108,15 @@ impl Residency {
             .unwrap_or(0)
     }
 
-    /// Fail unless every place of the layout sits inside the allocation it names; the
-    /// number of checked places goes back for the log.
+    /// Position of a layer in the plan: also the row its counts land in.
+    fn row_of(&self, layer: u32) -> Option<usize> {
+        self.config
+            .layers
+            .iter()
+            .position(|entry| entry.layer == layer)
+    }
+
+    /// Fail unless every place of the layout sits inside the allocation it names.
     fn check_layout(&self, allocations: &HashMap<String, (u64, usize)>) -> Result<usize> {
         let mut places = 0;
         for layer in &self.config.layers {
@@ -128,8 +135,7 @@ impl Residency {
         Ok(places)
     }
 
-    /// Adopt the permutation the pack materialised: read each layer's live slot map and
-    /// plan the policy from it.
+    /// Adopt the permutation the pack materialised.
     ///
     /// # Safety
     /// The rank's context must be current and the payload loaded, so every place the
@@ -155,9 +161,7 @@ impl Residency {
                         raw.len(),
                     )
                 })?;
-            // The pack ships its own expert → slot map; the plan must start from that
-            // permutation, otherwise every count would be attributed to the wrong expert
-            // and the controller would reshuffle rows towards a phantom imbalance.
+            // The plan starts from the pack's own expert → slot map.
             let mut order = vec![0u32; layout.experts as usize];
             for (expert, slot) in raw.chunks_exact(4).enumerate() {
                 let slot = i32::from_le_bytes(slot.try_into().unwrap());
@@ -184,8 +188,7 @@ impl Residency {
                 offset: layout.layer as u64 * experts * 8,
                 row_bytes: 8,
             };
-            // The captured graphs hand over the pointer tables they address rows through
-            // at the graph point; until then the layer plans without nodes to rewrite.
+            // The graph point fills them.
             layers.push(LayerState::new(
                 layout.clone(),
                 counts,
@@ -210,9 +213,7 @@ impl Residency {
         Ok(())
     }
 
-    /// Where the policy keeps its traffic memory: one file per rank, since each rank owns
-    /// its own copy of the parked layers. Without a pack directory it lives in the
-    /// temporary directory, so a load from an archive still works.
+    /// Where the policy keeps its traffic memory: one file per rank.
     fn map_path(&self) -> PathBuf {
         self.root
             .as_ref()
@@ -229,8 +230,7 @@ impl Residency {
     /// Load the counter kernel and its zeroed table into this rank's context.
     ///
     /// # Safety
-    /// The rank's context must be current and the driver table resolved; every call
-    /// below is a documented CUDA entry point.
+    /// The rank's context must be current and the driver table resolved.
     unsafe fn load_counters(&self, ctx: &DevicesCtx<'_>, experts: usize) -> Result<Counters> {
         let rows = COUNTER_ROWS;
         let table_bytes = rows * experts * 8;
@@ -274,8 +274,9 @@ impl Residency {
         let Ok(path) = std::env::var("FLARE_DEBUG_COUNTERS") else {
             return;
         };
-        // Touch `<path>.go` to dump the table between replays; the engine keeps
-        // running, so a live workload can be sampled without restarting it.
+        // Each rank owns its own table, so each writes its own files.
+        let path = format!("{path}-r{}", self.rank);
+        // Touch `<path>.go` to dump the table between replays.
         let driver = ctx.driver.clone();
         let context = ctx.context as usize;
         std::thread::spawn(move || {
@@ -287,8 +288,7 @@ impl Residency {
                     continue;
                 }
                 let mut bytes = vec![0u8; table_bytes];
-                // SAFETY: the table belongs to this context for the process lifetime;
-                // the copy is synchronous and touches only our own allocation.
+                // SAFETY: the table belongs to this context for the process lifetime.
                 let status = unsafe {
                     (driver.context_set)(context as *mut std::ffi::c_void);
                     (driver.context_sync)();
@@ -296,8 +296,6 @@ impl Residency {
                 };
                 let outcome = match status {
                     0 => {
-                        // Numbered, so a series of triggers yields a trace of windows
-                        // instead of overwriting one snapshot.
                         let target = format!("{path}.{generation}");
                         generation += 1;
                         std::fs::write(&target, &bytes)
@@ -338,7 +336,7 @@ fn inside(
     Ok(())
 }
 
-/// First eight bytes of an argument, little endian: a pointer or a size the graph stores.
+/// First eight bytes of an argument, little endian.
 fn word(bytes: &[u8]) -> u64 {
     let mut buffer = [0u8; 8];
     let take = bytes.len().min(8);
@@ -346,12 +344,65 @@ fn word(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(buffer)
 }
 
-/// Base of a flat MoE node's nine per-expert tables, when the node carries them: three
-/// trellis banks and six scale tables, 3072 bytes apart.
+/// Base of a flat MoE node's nine per-expert tables, when the node carries them.
 fn table_run(words: &[u64]) -> Option<usize> {
     (0..words.len().saturating_sub(8)).find(|start| {
         (0..9).all(|index| words[start + index] == words[*start] + index as u64 * 3072)
     })
+}
+
+/// One MoE node of a captured graph, and what it contributes to the plan.
+struct Reach<'a> {
+    layer: u32,
+    /// Base of the node's nine per-expert pointer tables.
+    base: u64,
+    /// The node's kernel: the counter reads its count vector when `counter` is set.
+    kernel: &'a crate::hooks::KernelNode,
+    /// First node of its layer in this graph, so this is where the counts are read.
+    counter: bool,
+}
+
+/// Walk one graph's kernels and attribute every MoE node to a parked layer; only the
+/// first node of a layer gets the counter.
+fn reach<'a>(kernels: &'a [crate::hooks::KernelNode], maps: &[(u64, u32)]) -> Vec<Reach<'a>> {
+    let mut current: Option<u32> = None;
+    let mut counted: Vec<u32> = Vec::new();
+    let mut out = Vec::new();
+    for kernel in kernels {
+        let words: Vec<u64> = kernel.parameters.iter().map(|bytes| word(bytes)).collect();
+        if let Some(layer) = words.iter().find_map(|value| {
+            maps.iter()
+                .find(|(address, _)| address == value)
+                .map(|(_, layer)| *layer)
+        }) {
+            current = Some(layer);
+        }
+        let Some(kind) = kind_of(&kernel.symbol) else {
+            continue;
+        };
+        // Prefill says nothing about the experts decode needs: only decode batches are
+        // counted.
+        if kind == "pb" {
+            continue;
+        }
+        let Some(start) = table_run(&words) else {
+            continue;
+        };
+        let Some(layer) = current else {
+            continue;
+        };
+        let counter = !counted.contains(&layer);
+        if counter {
+            counted.push(layer);
+        }
+        out.push(Reach {
+            layer,
+            base: words[start],
+            kernel,
+            counter,
+        });
+    }
+    out
 }
 
 /// Which of the pack's MoE kernels a symbol is, if it is one.
@@ -367,6 +418,55 @@ fn kind_of(symbol: &str) -> Option<&'static str> {
     }
 }
 
+/// Insert the counter behind one MoE node, and in front of everything that node feeds.
+///
+/// # Safety
+/// `template.handle` must be an editable graph of the current context, `moe` a position
+/// in it, and `arguments` must outlive the graphs' instantiation.
+unsafe fn inject(
+    driver: &Driver,
+    function: Handle,
+    template: &crate::hooks::TemplateCtx<'_>,
+    moe: usize,
+    arguments: &[u8; 24],
+    experts: u32,
+) -> Result<()> {
+    let mut values: [Handle; 4] = [
+        arguments[0..8].as_ptr() as *mut std::ffi::c_void,
+        arguments[8..16].as_ptr() as *mut std::ffi::c_void,
+        arguments[16..20].as_ptr() as *mut std::ffi::c_void,
+        arguments[20..24].as_ptr() as *mut std::ffi::c_void,
+    ];
+    let params = KernelParams {
+        function,
+        grid: [1, 1, 1],
+        block: [experts, 1, 1],
+        shared: 0,
+        arguments: values.as_mut_ptr(),
+        extra: std::ptr::null_mut(),
+        kernel: std::ptr::null_mut(),
+        context: std::ptr::null_mut(),
+    };
+    let mut node: Handle = std::ptr::null_mut();
+    driver.check(
+        "cuGraphAddKernelNode_v2 (residency counts)",
+        unsafe { (driver.graph_kernel)(&mut node, template.handle, &template.nodes[moe], 1, &params) },
+    )?;
+    for &(from, to, annotation) in template.edges {
+        if from as usize != moe {
+            continue;
+        }
+        let destination = template.nodes[to as usize];
+        let mut data = annotation;
+        data[0] = 0;
+        driver.check(
+            "cuGraphAddDependencies_v2 (residency counts)",
+            unsafe { (driver.graph_edges)(template.handle, &node, &destination, &data, 1) },
+        )?;
+    }
+    Ok(())
+}
+
 impl Hooks for Residency {
     fn name(&self) -> &'static str {
         "residency"
@@ -379,7 +479,7 @@ impl Hooks for Residency {
         }
         // SAFETY: the loader allocated this rank's memory and left its context current.
         let counters = unsafe { self.load_counters(ctx, experts)? };
-        // The transfers look names up in the model's map, plus the table this point owns.
+        // The transfers also resolve the counter table this point owns.
         let mut allocations = ctx.allocations.clone();
         allocations.insert(
             COUNTER_ALLOC.to_owned(),
@@ -391,10 +491,7 @@ impl Hooks for Residency {
             ctx.device,
             allocations,
         )?);
-        // Open the copy paths now, while nothing is in flight: the first tick that moves
-        // a row then pays for the move only. Landing rows are sized from the layout; a
-        // captured table that turns out wider grows the row on first use instead of
-        // reading or writing past it.
+        // Open the copy paths and size the landing rows from the layout.
         io.warm()?;
         let mut landing_bytes = 0usize;
         for layout in &self.config.layers {
@@ -420,18 +517,18 @@ impl Hooks for Residency {
         let Some(plan) = self.plan.take() else {
             return Err(invalid("residency: weights point without a plan"));
         };
-        let Some(io) = self.io.take() else {
+        if self.io.is_none() {
             return Err(invalid("residency: weights point without the device side"));
-        };
+        }
         let (layer_count, row_bytes) = (plan.layers.len(), plan.row_bytes);
-        let controller = crate::residency::controller::Controller::new(
+        let controller = Controller::new(
             plan.layers,
             &self.config.settings,
             self.config.settings.publish_every,
             row_bytes,
             plan.map_path,
         )?;
-        self.binding = Some(Arc::new(Binding::new(io, controller)));
+        self.controller = Some(controller);
         note(format!(
             "on_weights_loaded: layout {} layers, {places} places inside {} allocations; policy {layer_count} layers, {row_bytes} B per expert row, publish every {} steps",
             self.config.layers.len(),
@@ -442,89 +539,91 @@ impl Hooks for Residency {
     }
 
     fn on_graphs_ready(&mut self, ctx: &mut crate::hooks::GraphsCtx<'_>) -> Result<()> {
+        let Some(counters) = self.counters.as_ref() else {
+            return Ok(());
+        };
         if self.maps.is_empty() {
             return Ok(());
         }
-        let (mut graphs, mut moe_total) = (0usize, 0usize);
-        let (mut shared, mut split) = (0usize, 0usize);
-        let mut totals: std::collections::BTreeMap<&'static str, usize> =
-            std::collections::BTreeMap::new();
+        let (driver, function, table) =
+            (counters.driver.clone(), counters.function, counters.table);
+        let experts = self.experts();
+        let experts_arg = u32::try_from(experts)
+            .map_err(|_| invalid("residency: expert count out of range"))?;
+        // One entry per plan layer, every graph's copy included.
+        let mut tables: Vec<Vec<GraphNode>> = vec![Vec::new(); self.config.layers.len()];
+        let (mut graphs, mut moe_total, mut injected) = (0usize, 0usize, 0usize);
         for template in ctx.templates {
             graphs += 1;
-            let mut current: Option<u32> = None;
-            let mut claimed: Vec<u32> = Vec::new();
-            let mut kinds: std::collections::BTreeMap<&'static str, usize> =
-                std::collections::BTreeMap::new();
-            // Every kernel the layer got, in build order, with the buffer it counts from.
-            let mut twins: std::collections::BTreeMap<u32, Vec<(&'static str, u64)>> =
-                std::collections::BTreeMap::new();
-            let mut moe = 0usize;
-            for kernel in template.kernels {
-                let words: Vec<u64> = kernel.parameters.iter().map(|bytes| word(bytes)).collect();
-                if let Some(layer) = words.iter().find_map(|value| {
-                    self.maps
-                        .iter()
-                        .find(|(address, _)| address == value)
-                        .map(|(_, layer)| *layer)
-                }) {
-                    // The MoE node carries no slot map of its own: a node inherits the
-                    // layer of the last map reference seen in this graph.
-                    current = Some(layer);
-                }
-                let Some(kind) = kind_of(&kernel.symbol) else {
+            let reach = reach(template.kernels, &self.maps);
+            moe_total += reach.len();
+            let mut here = 0usize;
+            for node in &reach {
+                let Some(row) = self.row_of(node.layer) else {
                     continue;
                 };
-                if table_run(&words).is_none() {
+                tables[row].push(GraphNode {
+                    base: Address::at(node.base),
+                    experts,
+                });
+                if !node.counter {
                     continue;
                 }
-                *kinds.entry(kind).or_default() += 1;
-                *totals.entry(kind).or_default() += 1;
-                let counts = words.get(15).copied().unwrap_or(0);
-                let Some(layer) = current.filter(|layer| !claimed.contains(layer)) else {
-                    if let Some(layer) = current {
-                        twins.entry(layer).or_default().push((kind, counts));
-                    }
-                    continue;
-                };
-                claimed.push(layer);
-                twins.entry(layer).or_default().push((kind, counts));
-                moe += 1;
+                let argument = symbol::counts_argument(&node.kernel.symbol).ok_or_else(|| {
+                    invalid(format!(
+                        "residency: {} carries no count vector",
+                        node.kernel.symbol
+                    ))
+                })?;
+                let counts = node
+                    .kernel
+                    .parameters
+                    .get(argument)
+                    .map(|bytes| word(bytes))
+                    .unwrap_or(0);
+                if counts == 0 {
+                    return Err(invalid(format!(
+                        "residency: {} stores no count vector at argument {argument}",
+                        node.kernel.symbol
+                    )));
+                }
+                let row_arg = i32::try_from(node.layer)
+                    .map_err(|_| invalid("residency: layer id out of range"))?;
+                // The argument bytes outlive the call.
+                let mut arguments = Box::new([0u8; 24]);
+                arguments[0..8].copy_from_slice(&counts.to_le_bytes());
+                arguments[8..16].copy_from_slice(&table.to_le_bytes());
+                arguments[16..20].copy_from_slice(&row_arg.to_le_bytes());
+                arguments[20..24].copy_from_slice(&experts_arg.to_le_bytes());
+                self.params.push(arguments);
+                let arguments = self.params.last().expect("just pushed");
+                // SAFETY: the template is an editable graph of the rank whose context is
+                // current, and the position is one the capture reported.
+                unsafe {
+                    inject(
+                        &driver,
+                        function,
+                        template,
+                        node.kernel.index,
+                        arguments,
+                        experts_arg,
+                    )?;
+                }
+                here += 1;
+                injected += 1;
             }
-            let groups: Vec<String> = kinds
-                .iter()
-                .map(|(kind, count)| format!("{kind} x{count}"))
-                .collect();
             note(format!(
-                "on_graphs_ready: {}: {moe} MoE nodes ({})",
+                "on_graphs_ready: {}: {} MoE nodes, {here} counters",
                 template.name,
-                groups.join(", ")
+                reach.len()
             ));
-            if let Some((layer, nodes)) = twins.iter().find(|(_, nodes)| nodes.len() > 1) {
-                let pairs: Vec<String> = nodes
-                    .iter()
-                    .map(|(kind, counts)| format!("{kind} {counts:#x}"))
-                    .collect();
-                let same = nodes.iter().all(|(_, counts)| *counts == nodes[0].1);
-                if same {
-                    shared += 1;
-                } else {
-                    split += 1;
-                }
-                note(format!(
-                    "on_graphs_ready: {}: layer {layer} twins {}",
-                    template.name,
-                    pairs.join(", ")
-                ));
-            }
-            moe_total += moe;
         }
-        let kinds: Vec<String> = totals
-            .iter()
-            .map(|(kind, count)| format!("{kind} x{count}"))
-            .collect();
+        let Some(controller) = self.controller.as_mut() else {
+            return Err(invalid("residency: graph point without a controller"));
+        };
+        controller.attach_tables(tables)?;
         note(format!(
-            "on_graphs_ready: {graphs} graphs, {moe_total} MoE nodes; twins share a buffer in {shared} graphs, differ in {split}; all kinds {}",
-            kinds.join(", ")
+            "on_graphs_ready: {graphs} graphs, {moe_total} MoE nodes, {injected} counters"
         ));
         Ok(())
     }

@@ -9,9 +9,7 @@ use crate::Result;
 use crate::residency::{ExpertId, Slot};
 
 /// Capture one expert's addresses out of a graph's nine pointer blocks, and the stride
-/// of each block from two experts that sit in adjacent slots.
-///
-/// The blocks are read once for the whole layer, so this only decodes them.
+/// of each block.
 pub(super) fn capture(
     rows: &Rows,
     expert: ExpertId,
@@ -41,11 +39,7 @@ pub(super) struct Point<'a> {
     pub rows: &'a [Span; EXL3_BLOCKS],
 }
 
-/// Point every expert in `points` at its rows: one read and one write for the whole
-/// tick, whatever phases the layers are in.
-///
-/// A batch is one driver round trip however many graphs it covers, and the writes land
-/// inside the tick because the next step's kernels dereference these tables.
+/// Point every expert in `points` at its rows, in one read and one write.
 pub(super) fn point(io: &dyn DeviceIo, points: &[Point<'_>]) -> Result<()> {
     if points.is_empty() {
         return Ok(());
