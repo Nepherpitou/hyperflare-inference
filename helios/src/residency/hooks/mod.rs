@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::layout::{Config, Place};
 use super::symbol;
 use super::{invalid, note};
-use crate::hooks::{AssetsCtx, DevicesCtx, Hooks};
+use crate::hooks::{AssetsCtx, DevicesCtx, Hooks, StepEnd, StepStart};
 use crate::residency::controller::{Address, Controller, DeviceIo as _, GraphNode, LayerState};
 use crate::residency::io::DriverIo;
 use crate::runtime_core::driver::{Driver, Handle, KernelParams};
@@ -41,6 +41,10 @@ pub struct Residency {
     controller: Option<Controller>,
     /// The argument block of every injected counter node.
     params: Vec<Box<[u8; 24]>>,
+    /// Plans committed, decode plans among them, and step ends that saw the rank idle.
+    steps: u64,
+    decodes: u64,
+    idle: u64,
 }
 
 /// One plan for this rank.
@@ -90,6 +94,9 @@ pub fn build(source: &crate::hooks::Source<'_>) -> Result<Box<dyn crate::hooks::
             counters: None,
             controller: None,
             params: Vec::new(),
+            steps: 0,
+            decodes: 0,
+            idle: 0,
         }))
     } else {
         Err(crate::Error::Admission(crate::AdmissionError::Feature(
@@ -628,7 +635,37 @@ impl Hooks for Residency {
         Ok(())
     }
 
+    fn on_step_start(&mut self, ctx: &StepStart<'_>) -> Result<()> {
+        self.steps += 1;
+        if matches!(
+            ctx.kind,
+            crate::execution::GraphKind::Decode | crate::execution::GraphKind::Speculative
+        ) {
+            self.decodes += 1;
+        }
+        Ok(())
+    }
+
+    fn on_step_end(&mut self, ctx: &StepEnd<'_>) -> Result<()> {
+        if ctx.idle {
+            self.idle += 1;
+        }
+        if self.steps % 200 == 0 {
+            note(format!(
+                "steps: {} started, {} decode, {} idle ends, {} rows",
+                self.steps, self.decodes, self.idle, ctx.rows
+            ));
+        }
+        Ok(())
+    }
+
     fn on_shutdown(&mut self) {
+        if self.steps != 0 {
+            note(format!(
+                "steps: {} started, {} decode, {} idle ends",
+                self.steps, self.decodes, self.idle
+            ));
+        }
         // SAFETY: the rank destroys every executable before this point, so nothing still
         // names the counter kernel; the rank's context is current and this owner is the
         // only one that frees the table.

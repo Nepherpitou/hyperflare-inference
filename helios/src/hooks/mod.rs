@@ -122,12 +122,14 @@ pub struct StepStart<'a> {
     pub graph: &'a str,
     /// The graph's kind.
     pub kind: GraphKind,
-    /// Requests in the round.
+    /// Requests the round may hold.
     pub batch: usize,
-    /// Target width, including the pending token.
+    /// Target width the graph was captured for.
     pub width: usize,
     /// Drafts the round offers.
     pub drafts: usize,
+    /// The planar stream the frame is enqueued on.
+    pub stream: Handle,
     /// The plan's fence.
     pub fence: u64,
 }
@@ -139,10 +141,50 @@ pub struct StepEnd<'a> {
     pub start: StepStart<'a>,
     /// True when no frame of this rank is still in flight.
     pub idle: bool,
-    /// Target tokens this round emitted.
-    pub tokens: u32,
-    /// Wall time from launch to completion.
-    pub wall_ns: u64,
-    /// The graph's own GPU time.
-    pub gpu_ns: u64,
+    /// Completion rows this frame reported, one per request it served.
+    pub rows: u32,
+}
+
+/// One rank's integrators: the set a load installed, shared with the executor that
+/// drives the step points.
+#[derive(Clone, Default)]
+pub struct HooksContainer {
+    inner: std::sync::Arc<std::sync::Mutex<Vec<Box<dyn Hooks>>>>,
+}
+
+impl std::fmt::Debug for HooksContainer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HooksContainer({} integrators)", self.len())
+    }
+}
+
+impl HooksContainer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add one load's integrators, after the ones already installed.
+    pub fn push(&self, hooks: Vec<Box<dyn Hooks>>) {
+        self.held().extend(hooks);
+    }
+
+    /// Run every integrator in registration order; the first error stops the point.
+    pub fn each(&self, mut run: impl FnMut(&mut dyn Hooks) -> Result<()>) -> Result<()> {
+        for hook in self.held().iter_mut() {
+            run(hook.as_mut())?;
+        }
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.held().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held().is_empty()
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Vec<Box<dyn Hooks>>> {
+        self.inner.lock().unwrap_or_else(|held| held.into_inner())
+    }
 }

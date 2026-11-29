@@ -192,6 +192,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         ],
     };
     ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![],
+        hooks: crate::hooks::HooksContainer::default(),
         engram: None,
         collectives: None,
         cache: None,

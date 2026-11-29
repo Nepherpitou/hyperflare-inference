@@ -109,7 +109,7 @@ pub struct NativeResources {
     /// from the module images by `prepare_kernels`; consulted only under a stack-limit override.
     kernel_stack: std::result::Result<(u64, String), String>,
     /// Lifecycle integrators, in registration order.
-    hooks: Vec<Box<dyn crate::hooks::Hooks>>,
+    hooks: crate::hooks::HooksContainer,
     #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
 }
@@ -406,7 +406,7 @@ impl NativeResources {
                 events: HashMap::new(),
                 cache: None,
                 kernel_stack: Err("kernels are not prepared".into()),
-                hooks: Vec::new(),
+                hooks: crate::hooks::HooksContainer::new(),
                 #[cfg(windows)]
                 host_mappings: Vec::new(),
             };
@@ -1146,11 +1146,11 @@ impl NativeResources {
                         kernels: &graph.kernels,
                     })
                     .collect();
-                for hook in &mut self.hooks {
+                self.hooks.each(|hook| {
                     hook.on_graphs_ready(&mut crate::hooks::GraphsCtx {
                         templates: &templates,
-                    })?;
-                }
+                    })
+                })?;
             }
             // Nothing may edit a template now, so the graphs go out back to back.
             for (graph, spec) in built.iter().zip(&core.graphs) {
@@ -1340,9 +1340,14 @@ impl NativeResources {
         Ok(())
     }
 
-    /// Register this rank's integrators, in the order the caller wants them run.
-    pub(crate) fn attach(&mut self, hooks: Vec<Box<dyn crate::hooks::Hooks>>) {
-        self.hooks.extend(hooks);
+    /// Install this rank's integrators, in the order the caller wants them run.
+    pub(crate) fn attach(&mut self, hooks: crate::hooks::HooksContainer) {
+        self.hooks = hooks;
+    }
+
+    /// The integrators the executor drives at the step points.
+    pub(crate) fn hooks(&self) -> crate::hooks::HooksContainer {
+        self.hooks.clone()
     }
 
     /// Every allocation is known, the payload is loaded and this rank's context is
@@ -1358,13 +1363,12 @@ impl NativeResources {
         self.driver.check("cuCtxSetCurrent", unsafe {
             (self.driver.context_set)(self.context)
         })?;
-        for hook in &mut self.hooks {
+        self.hooks.each(|hook| {
             hook.on_weights_loaded(&crate::hooks::AssetsCtx {
                 allocations: &allocations,
                 driver: &self.driver,
-            })?;
-        }
-        Ok(())
+            })
+        })
     }
 
     /// The model's memory is allocated and this rank's context is usable; the payload is
@@ -1380,15 +1384,14 @@ impl NativeResources {
         self.driver.check("cuCtxSetCurrent", unsafe {
             (self.driver.context_set)(self.context)
         })?;
-        for hook in &mut self.hooks {
+        self.hooks.each(|hook| {
             hook.on_devices_ready(&crate::hooks::DevicesCtx {
                 driver: &self.driver,
                 context: self.context,
                 device: self.device,
                 allocations: &allocations,
-            })?;
-        }
-        Ok(())
+            })
+        })
     }
 }
 
@@ -1416,9 +1419,10 @@ impl Drop for NativeResources {
                 (self.driver.module_unload)(*module);
             }
             // Executables are gone, so nothing still names a hook's kernels.
-            for hook in &mut self.hooks {
+            let _ = self.hooks.each(|hook| {
                 hook.on_shutdown();
-            }
+                Ok(())
+            });
             for allocation in self.allocations.values() {
                 if allocation.nbytes == 0 {
                     continue;

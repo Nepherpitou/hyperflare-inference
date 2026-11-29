@@ -97,6 +97,7 @@ impl NativeResources {
         }).collect::<Result<Vec<_>>>()?;
         let manifest = ExecutionManifest {
             tuning_graphs,
+            hooks: self.hooks(),
             collectives: None,
             engram: None,
             cache: self.cache.clone(),

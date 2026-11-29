@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use super::Hooks;
+use super::{HooksContainer, Hooks};
 use crate::Result;
 use crate::startup::Phase;
 
@@ -51,11 +51,11 @@ impl Set {
 
     /// One instance per integrator for the rank `source` names; an integrator that
     /// refuses to build is reported and left out.
-    pub(crate) fn build(&self, phase: &Phase, source: &Source<'_>) -> Vec<Box<dyn Hooks>> {
-        let mut hooks = Vec::with_capacity(self.factories.len());
+    pub(crate) fn build(&self, phase: &Phase, source: &Source<'_>) -> HooksContainer {
+        let hooks = HooksContainer::new();
         for (name, factory) in &self.factories {
             match factory(source) {
-                Ok(hook) => hooks.push(hook),
+                Ok(hook) => hooks.push(vec![hook]),
                 Err(error) => phase.detail(format!("{name}: {error}")),
             }
         }

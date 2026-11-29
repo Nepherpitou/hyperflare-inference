@@ -44,6 +44,9 @@ fn resident() -> Residency {
         counters: None,
         controller: None,
         params: Vec::new(),
+        steps: 0,
+        decodes: 0,
+        idle: 0,
     }
 }
 
@@ -141,4 +144,34 @@ fn a_node_without_the_nine_tables_is_not_a_moe_body() {
     kernel.parameters[9] = 0u64.to_le_bytes().to_vec();
     let kernels = vec![prep(0, 0x5000), kernel];
     assert!(reach(&kernels, &maps).is_empty());
+}
+
+#[test]
+fn the_step_points_count_decode_plans_and_idle_ends() {
+    use crate::execution::GraphKind;
+
+    let mut hook = resident();
+    let start = |kind| {
+        crate::hooks::StepStart {
+            graph: "decode",
+            kind,
+            batch: 4,
+            width: 6,
+            drafts: 5,
+            stream: std::ptr::null_mut(),
+            fence: 1,
+        }
+    };
+    let end = |start, idle| crate::hooks::StepEnd {
+        start,
+        idle,
+        rows: 6,
+    };
+    hook.on_step_start(&start(GraphKind::Decode)).unwrap();
+    hook.on_step_end(&end(start(GraphKind::Decode), true)).unwrap();
+    hook.on_step_start(&start(GraphKind::Speculative)).unwrap();
+    hook.on_step_end(&end(start(GraphKind::Speculative), false)).unwrap();
+    hook.on_step_start(&start(GraphKind::ScoredPrefill)).unwrap();
+    hook.on_step_end(&end(start(GraphKind::ScoredPrefill), true)).unwrap();
+    assert_eq!((hook.steps, hook.decodes, hook.idle), (3, 2, 2));
 }

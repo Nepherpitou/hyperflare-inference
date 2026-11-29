@@ -707,6 +707,11 @@ impl Stream {
         })
     }
 
+    /// The driver handle of this stream, for a hook that enqueues its own work.
+    pub(crate) fn raw(&self) -> Handle {
+        self.handle as Handle
+    }
+
     pub(crate) fn host_buffer(&self, nbytes: usize) -> Result<PinnedHost> {
         self.allocate_host(nbytes, 0)
     }

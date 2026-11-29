@@ -726,7 +726,12 @@ impl NativeModel {
                 rank,
             };
             let built = hooks.build(&phase, &source);
-            names = built.iter().map(|hook| hook.name()).collect();
+            if rank == 0 {
+                built.each(|hook| {
+                    names.push(hook.name());
+                    Ok(())
+                })?;
+            }
             pending.push(built);
         }
         phase.finish(format!(

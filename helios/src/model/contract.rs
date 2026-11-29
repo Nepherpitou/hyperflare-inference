@@ -710,6 +710,7 @@ mod tests {
         };
         let mut manifest = ExecutionManifest {
             engram: None, collectives: None, cache: None, offload: None,
+            hooks: crate::hooks::HooksContainer::default(),
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,

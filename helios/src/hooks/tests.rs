@@ -33,7 +33,14 @@ fn a_failing_factory_is_left_out() {
         .with("bad", |_| Err(crate::Error::from(String::from("no layout"))));
     let hooks = set.build(&phase(), &source());
     assert_eq!(hooks.len(), 1);
-    assert_eq!(hooks[0].name(), "stub");
+    let mut names = Vec::new();
+    hooks
+        .each(|hook| {
+            names.push(hook.name());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(names, ["stub"]);
     assert_eq!(set.len(), 2);
 }
 
