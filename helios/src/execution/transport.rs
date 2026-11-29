@@ -1081,6 +1081,15 @@ impl GraphExecutor {
             queued,
         });
         self.next_sequence += 1;
+        let step = crate::hooks::StepStart {
+            graph: &graph.name,
+            kind: graph.kind,
+            batch: graph.batch_capacity,
+            width: graph.token_capacity,
+            drafts: graph.draft_tokens,
+            stream: resources.model.raw(),
+            fence: fence.0,
+        };
         let mut operation = || -> Result<()> {
             // Validated destinations are disjoint, so copies within a batch do
             // not depend on each other. Omitted input ranges remain untouched.
@@ -1097,6 +1106,7 @@ impl GraphExecutor {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
                 }
             }
+            self.manifest.hooks.each(|hook| hook.on_step_start(&step))?;
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
@@ -1296,7 +1306,7 @@ impl GraphExecutor {
                 return Err(error);
             }
         }
-        Ok(Some(FrameCompletion {
+        let completion = FrameCompletion {
             fence: pending.fence,
             graph_index: pending.graph_index,
             timing: ExecutionTiming {
@@ -1350,7 +1360,27 @@ impl GraphExecutor {
             } else {
                 None
             },
-        }))
+        };
+        let queue_depth = resources.frames.iter().all(|frame| frame.pending.is_none());
+        if !self.manifest.hooks.is_empty() {
+            let graph = &self.manifest.graphs[pending.graph_index];
+            self.manifest.hooks.each(|hook| {
+                hook.on_step_end(&crate::hooks::StepEnd {
+                    start: crate::hooks::StepStart {
+                        graph: &graph.name,
+                        kind: graph.kind,
+                        batch: graph.batch_capacity,
+                        width: graph.token_capacity,
+                        drafts: graph.draft_tokens,
+                        stream: resources.model.raw(),
+                        fence: pending.fence.0,
+                    },
+                    idle: queue_depth,
+                    rows: completion.records.len() as u32,
+                })
+            })?;
+        }
+        Ok(Some(completion))
     }
 
     pub fn close(&mut self) -> Shutdown {

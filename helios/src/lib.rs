@@ -12,11 +12,14 @@ mod cuda;
 pub mod engram;
 pub mod error;
 pub mod execution;
+#[cfg(feature = "runtime-core")]
+pub mod hooks;
 #[cfg(feature = "grammar")]
 pub mod grammar;
 pub mod model;
 pub mod offload;
 mod os;
+pub mod residency;
 #[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 #[cfg_attr(all(kani, not(feature = "server")), allow(dead_code))]
 pub mod output;

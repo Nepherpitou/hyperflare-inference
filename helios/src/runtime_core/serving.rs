@@ -185,6 +185,7 @@ impl NativeResources {
         let manifest = ExecutionManifest {
             tuning_graphs,
             persistent_workers,
+            hooks: self.hooks(),
             collectives: None,
             engram: None,
             cache: self.cache.clone(),

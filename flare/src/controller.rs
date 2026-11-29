@@ -2867,10 +2867,12 @@ impl Worker {
             lease,
             drained: false,
         };
+        let hooks = flare_helios::hooks::Set::new()
+            .with("residency", flare_helios::residency::hooks::build);
         // SAFETY: Publisher consent authorizes running a trusted prepared core.
         // Its programs must obey the loader's CUDA contract; signatures do not
         // establish memory safety. The owned session retains resources through drain.
-        let owner = match unsafe { NativeModel::load(core, &[0], &options, &progress) } {
+        let owner = match unsafe { NativeModel::load(core, &[0], &options, &progress, &hooks) } {
             Ok(owner) => owner,
             Err(error) => {
                 // The loader does not return drain evidence. Keep the core

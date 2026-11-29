@@ -41,6 +41,10 @@ pub struct LoadOptions {
     pub prefix_cache: crate::offload::PrefixCacheOffload,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
+    /// CUDA per-thread stack limit in bytes, replacing the one the core recorded (absent: the
+    /// `FLARE_CUDA_STACK_LIMIT` environment variable, then the recorded limit). The load refuses
+    /// a value below the largest stack of any kernel the core registers.
+    pub cuda_stack_limit: Option<usize>,
 }
 
 impl LoadOptions {
