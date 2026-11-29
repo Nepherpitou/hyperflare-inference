@@ -487,7 +487,13 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             .allocations
             .iter()
             .filter(|a| Memory::try_from(a.memory) == Ok(memory))
-            .map(|a| a.nbytes)
+            .map(|a| match memory {
+                // A merged expert bank (`mixed-<i>-<device bytes>`) holds only its device prefix in VRAM.
+                Memory::Device => {
+                    super::mixed_device_bytes_named(&a.name, a.nbytes).unwrap_or(a.nbytes)
+                }
+                _ => a.nbytes,
+            })
             .sum()
     };
     let sized: Vec<Value> = bundle

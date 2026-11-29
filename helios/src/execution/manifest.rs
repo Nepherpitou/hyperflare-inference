@@ -423,6 +423,8 @@ impl PersistentWorkerDescriptor {
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
+    /// This rank's integrators, driven at the step points.
+    pub hooks: crate::hooks::HooksContainer,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
     pub collectives: Option<CollectiveHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.

@@ -734,6 +734,9 @@ impl VerifiedCore {
     /// Open a core for one rank. Payload cores must be unambiguous: exactly one deployment,
     /// and either an explicit rank or a core holding a single rank.
     pub fn open(path: &Path, publishers: &[Publisher], rank: Option<usize>) -> Result<Self> {
+        // The serving CLI opens its pack here and in `open_tensor_parallel`, whichever
+        // carrier it holds; `residency.json` lives in that same directory.
+        crate::runtime_core::set_model_root(path);
         match crate::runtime_core::NativeResources::core_format(path)? {
             crate::runtime_core::CoreFormat::Legacy => {
                 Ok(Self::Legacy(LegacyVerified::open(path, publishers, rank)?))
@@ -772,6 +775,7 @@ impl VerifiedCore {
         if tensor_parallel == 0 {
             return Err(invalid("tensor-parallel size must be positive"));
         }
+        crate::runtime_core::set_model_root(path);
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
         let verified = payload_auth::verify_metadata(

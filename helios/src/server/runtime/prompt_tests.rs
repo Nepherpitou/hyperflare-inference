@@ -22,7 +22,7 @@ fn prompt_prefill_gpu_and_native_costs() {
     let authorized = verified.authorize(&namespace, false).unwrap();
     // The test's explicit publisher file authorizes this core's captured code.
     let owner = unsafe { NativeModel::load(authorized, &[0], &LoadOptions::default(),
-        &crate::startup::StartupProgress::silent()).unwrap() };
+        &crate::startup::StartupProgress::silent(), &crate::hooks::Set::default()).unwrap() };
     let manifest = owner.manifests().unwrap().remove(0);
     let bootstrap = crate::server::Bootstrap::load(&owner.server_config().to_string(), &manifest).unwrap();
     let frontend = Arc::new(bootstrap.frontend);
