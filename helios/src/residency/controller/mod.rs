@@ -309,6 +309,7 @@ impl Controller {
             over: 0,
         };
         let mut miss = 0f64;
+        let mut ranked: Vec<(u32, f64)> = Vec::with_capacity(self.layers.len());
         for state in &self.layers {
             let at = state.counts.offset as usize - region.at;
             let row = counts
@@ -334,18 +335,26 @@ impl Controller {
                 if share > 0.05 {
                     window.over += 1;
                 }
+                ranked.push((state.layout.layer, share));
             }
         }
+        ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+        let top: Vec<String> = ranked
+            .iter()
+            .take(5)
+            .map(|(layer, share)| format!("{layer}: {:.1}%", 100.0 * share))
+            .collect();
         window.miss = if window.routes > 0.0 { miss / window.routes } else { 0.0 };
         note(format!(
-            "window: {} steps, {:.0} routes/layer, miss {:.2}% (worst {:.2}% on layer {}), {} of {} layers above 5%",
+            "window: {} steps, {:.0} routes/layer, miss {:.2}% (worst {:.2}% on layer {}), {} of {} layers above 5% [{}]",
             window.steps,
             window.routes / self.layers.len().max(1) as f64,
             100.0 * window.miss,
             100.0 * window.worst,
             window.worst_layer,
             window.over,
-            self.layers.len()
+            self.layers.len(),
+            top.join(", ")
         ));
         Ok(window)
     }
