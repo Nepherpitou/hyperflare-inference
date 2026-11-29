@@ -17,8 +17,11 @@ pub struct LayerState {
     pub counts: Place,
     /// Per captured graph, the node whose nine tables name this layer's rows.
     pub tables: Vec<GraphNode>,
-    /// The host rows no pointer names, block by block.
-    pub free: Option<[Span; EXL3_BLOCKS]>,
+    /// The staging rows one layer copies through, block by block. Bytes never stay here:
+    /// a parked expert's rows live in its own bank slot.
+    pub staging: Option<[Span; EXL3_BLOCKS]>,
+    /// Bytes in one expert's row of each block, measured before the layer first moved.
+    pub sizes: Option<[usize; EXL3_BLOCKS]>,
 }
 
 impl LayerState {
@@ -36,7 +39,8 @@ impl LayerState {
             plan,
             counts,
             tables,
-            free: None,
+            staging: None,
+            sizes: None,
         })
     }
 
@@ -44,20 +48,4 @@ impl LayerState {
     pub(super) fn count_bytes(&self) -> usize {
         self.layout.experts as usize * 8
     }
-}
-
-/// Outcome of one tick, with the time each part of it took: the counters read, the
-/// drain, the pointer tables, the row copies, the moves started, and their sum.
-#[derive(Clone, Debug, Default)]
-pub struct TickReport {
-    pub step: u64,
-    pub layers: usize,
-    pub moves: usize,
-    pub bytes: usize,
-    pub counters: std::time::Duration,
-    pub drain: std::time::Duration,
-    pub tables: std::time::Duration,
-    pub copies: std::time::Duration,
-    pub starts: std::time::Duration,
-    pub elapsed: std::time::Duration,
 }

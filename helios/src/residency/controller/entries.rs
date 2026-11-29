@@ -1,18 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! One MoE node's nine per-expert pointer tables: where the rows of every expert live.
+//! One MoE node's nine pointer tables: where the rows of every bank slot live.
 
 use crate::Result;
-use crate::residency::ExpertId;
 
 use super::{Address, invalid};
 
-/// Nine per-expert tables of the EXL3 flat MoE node.
+/// Nine pointer tables of the EXL3 flat MoE node.
 pub const EXL3_BLOCKS: usize = 9;
 
 /// One captured graph's MoE node: the nine tables of one layer in that graph, one
-/// address per expert each, back to back.
+/// address per bank slot each, back to back.
 #[derive(Clone, Copy, Debug)]
 pub struct GraphNode {
     pub base: Address,
@@ -31,42 +30,25 @@ impl GraphNode {
     }
 }
 
-/// Every expert's nine row addresses, as the tables hold them: `rows[expert][block]`.
+/// Every bank slot's nine row addresses, as the tables hold them: `rows[slot][block]`.
+///
+/// The nine arrays the kernels take are indexed by the *bank slot*, not by the router's
+/// expert id: `_pointer_table` builds `arange(E) * stride + base`, and the recipe passes
+/// slots (`row_exp`) into the kernels.
 #[derive(Clone, Debug)]
 pub struct Rows(Vec<[u64; EXL3_BLOCKS]>);
 
 impl Rows {
-    pub fn new(rows: Vec<[u64; EXL3_BLOCKS]>) -> Self {
-        Self(rows)
-    }
-
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// One slot's addresses, block by block.
+    pub fn slot(&self, slot: usize) -> Option<&[u64; EXL3_BLOCKS]> {
+        self.0.get(slot)
     }
 
-    /// One expert's addresses, block by block.
-    pub fn expert(&self, id: ExpertId) -> Option<&[u64; EXL3_BLOCKS]> {
-        self.0.get(id.raw() as usize)
-    }
-
-    /// Point one expert's row in one block at `at`.
-    pub fn set(&mut self, id: ExpertId, block: usize, at: u64) -> Result<()> {
-        let row = self
-            .0
-            .get_mut(id.raw() as usize)
-            .ok_or_else(|| invalid(format!("residency: expert {id} has no pointer row")))?;
-        let entry = row
-            .get_mut(block)
-            .ok_or_else(|| invalid(format!("residency: block {block} of {EXL3_BLOCKS}")))?;
-        *entry = at;
-        Ok(())
-    }
-
-    /// Decode the tables' bytes as the kernel lays them out: `[block][expert]`.
+    /// Decode the tables' bytes as the kernel lays them out: `[block][slot]`.
     pub fn from_block_major(flat: &[u64], experts: usize) -> Result<Self> {
         if flat.len() != EXL3_BLOCKS * experts {
             return Err(invalid(format!(

@@ -3,7 +3,7 @@
 
 //! The counter table: one span over every parked layer.
 
-use super::{Controller, DeviceIo, Region, invalid};
+use super::{Controller, Region, invalid};
 use crate::Result;
 
 impl Controller {
@@ -27,19 +27,5 @@ impl Controller {
             end = end.max(at + state.count_bytes());
         }
         Ok((Region::new(&first.counts.alloc, start), end - start))
-    }
-
-    /// Read every layer's counter row in one transfer.
-    pub(super) fn read_counts(&self, io: &dyn DeviceIo) -> Result<Vec<u8>> {
-        let (region, len) = self.counter_span()?;
-        let mut raw = vec![0u8; len];
-        io.read(region, &mut raw)?;
-        Ok(raw)
-    }
-
-    /// Clear every layer's counter row in one call.
-    pub(super) fn reset_counts(&self, io: &dyn DeviceIo) -> Result<()> {
-        let (region, len) = self.counter_span()?;
-        io.zero(region, len)
     }
 }

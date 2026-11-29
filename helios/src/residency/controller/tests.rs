@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::residency::layout::{LayerLayout, Place};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 /// An in-memory device: every allocation sits at its own base address.
@@ -13,34 +13,28 @@ use std::collections::HashMap;
 struct Fake {
     buffers: RefCell<HashMap<String, Vec<u8>>>,
     bases: RefCell<HashMap<String, u64>>,
-    next_base: std::cell::Cell<u64>,
-    /// Table batches, and the largest one.
-    reads: std::cell::Cell<usize>,
-    writes: std::cell::Cell<usize>,
-    widest: std::cell::Cell<usize>,
-    /// Row batches, and the rows they carried.
-    batches: std::cell::Cell<usize>,
-    rows: std::cell::Cell<usize>,
-    /// Map batches.
-    maps: std::cell::Cell<usize>,
+    next_base: Cell<u64>,
     /// Counter snapshots: the range each slot copies when its event lands.
-    snapshots: RefCell<[Option<(String, usize, usize)>; 2]>,
-    next_snapshot: std::cell::Cell<usize>,
+    counters: RefCell<[Option<(String, usize, usize)>; 2]>,
+    next_counter: Cell<usize>,
+    /// Table snapshots: the nodes each slot copies.
+    tables: RefCell<[Option<Vec<GraphNode>>; 2]>,
+    next_table: Cell<usize>,
     /// Set when a snapshot must look unfinished.
-    pending: std::cell::Cell<bool>,
-    /// The order the window asked for its transfers.
+    pending: Cell<bool>,
+    /// The order the controller asked for its transfers.
     journal: RefCell<Vec<&'static str>>,
 }
 
 impl Fake {
     fn alloc(&self, name: &str, bytes: usize) -> u64 {
-        // Bases start clear of zero and stay far apart.
         let base = self.next_base.get().max(0x10_0000);
         self.next_base.set(base + bytes as u64 + 0x10_0000);
         self.bases.borrow_mut().insert(name.into(), base);
         self.buffers.borrow_mut().insert(name.into(), vec![0u8; bytes]);
         base
     }
+
     fn resolve(&self, address: u64, len: usize) -> Result<(String, usize)> {
         let buffers = self.buffers.borrow();
         for (name, base) in self.bases.borrow().iter() {
@@ -58,6 +52,7 @@ impl Fake {
             address + len as u64
         )))
     }
+
     fn move_bytes(&self, from: u64, to: u64, len: usize) -> Result<()> {
         let (source, at) = self.resolve(from, len)?;
         let (destination, into) = self.resolve(to, len)?;
@@ -69,20 +64,51 @@ impl Fake {
         target[into..into + len].copy_from_slice(&bytes);
         Ok(())
     }
+
     fn fill_rows(&self, alloc: &str, offset: usize, row: usize, slots: usize, seed: u8) {
         let mut buffers = self.buffers.borrow_mut();
         let buffer = buffers.get_mut(alloc).unwrap();
         for slot in 0..slots {
             for byte in 0..row {
-                buffer[offset + slot * row + byte] = seed.wrapping_add(slot as u8).wrapping_add(byte as u8);
+                buffer[offset + slot * row + byte] =
+                    seed.wrapping_add(slot as u8).wrapping_add(byte as u8);
             }
         }
     }
+
     fn write_at(&self, alloc: &str, offset: usize, bytes: &[u8]) {
         let mut buffers = self.buffers.borrow_mut();
         buffers.get_mut(alloc).unwrap()[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
-    /// Address of one row, which is how the pointer tables name it.
+
+    fn read(&self, at: Region<'_>, bytes: &mut [u8]) -> Result<()> {
+        let buffers = self.buffers.borrow();
+        let buffer = buffers
+            .get(at.alloc)
+            .ok_or_else(|| invalid(format!("fake: missing {}", at.alloc)))?;
+        let range = buffer
+            .get(at.at..at.at + bytes.len())
+            .ok_or_else(|| invalid("fake: read out of range"))?;
+        bytes.copy_from_slice(range);
+        Ok(())
+    }
+
+    fn write(&self, at: Region<'_>, bytes: &[u8]) -> Result<()> {
+        let mut buffers = self.buffers.borrow_mut();
+        let buffer = buffers
+            .get_mut(at.alloc)
+            .ok_or_else(|| invalid(format!("fake: missing {}", at.alloc)))?;
+        buffer
+            .get_mut(at.at..at.at + bytes.len())
+            .ok_or_else(|| invalid("fake: write out of range"))?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn zero(&self, at: Region<'_>, len: usize) -> Result<()> {
+        self.write(at, &vec![0u8; len])
+    }
+
     fn at(&self, alloc: &str, offset: usize) -> Result<u64> {
         let base = self
             .bases
@@ -92,7 +118,7 @@ impl Fake {
             .ok_or_else(|| invalid(format!("fake: no allocation {alloc}")))?;
         Ok(base + offset as u64)
     }
-    /// One graph's node, read from the buffer that holds its tables.
+
     fn read_tables(&self, node: GraphNode) -> Result<Rows> {
         let len = node.len_bytes();
         let (name, at) = self.resolve(node.base.raw(), len)?;
@@ -102,51 +128,10 @@ impl Fake {
             .collect();
         Rows::from_block_major(&flat, node.experts)
     }
-    /// Replace them in place.
-    fn write_tables(&self, node: GraphNode, rows: &Rows) -> Result<()> {
-        let flat = rows.to_block_major();
-        let mut raw = Vec::with_capacity(flat.len() * 8);
-        for value in flat {
-            raw.extend_from_slice(&value.to_le_bytes());
-        }
-        let (name, at) = self.resolve(node.base.raw(), raw.len())?;
-        let mut buffers = self.buffers.borrow_mut();
-        let target = buffers
-            .get_mut(&name)
-            .ok_or_else(|| invalid(format!("fake: no allocation {name}")))?;
-        target[at..at + raw.len()].copy_from_slice(&raw);
-        Ok(())
-    }
+
 }
 
 impl DeviceIo for Fake {
-    fn read(&self, at: Region<'_>, bytes: &mut [u8]) -> Result<()> {
-        let (alloc, start) = (at.alloc, at.at);
-        let buffers = self.buffers.borrow();
-        let buffer = buffers
-            .get(alloc)
-            .ok_or_else(|| invalid(format!("missing {alloc}")))?;
-        if start + bytes.len() > buffer.len() {
-            return Err(invalid("read out of range"));
-        }
-        bytes.copy_from_slice(&buffer[start..start + bytes.len()]);
-        Ok(())
-    }
-    fn write(&self, at: Region<'_>, bytes: &[u8]) -> Result<()> {
-        let (alloc, start) = (at.alloc, at.at);
-        let mut buffers = self.buffers.borrow_mut();
-        let buffer = buffers
-            .get_mut(alloc)
-            .ok_or_else(|| invalid(format!("missing {alloc}")))?;
-        if start + bytes.len() > buffer.len() {
-            return Err(invalid("write out of range"));
-        }
-        buffer[start..start + bytes.len()].copy_from_slice(bytes);
-        Ok(())
-    }
-    fn zero(&self, at: Region<'_>, len: usize) -> Result<()> {
-        self.write(at, &vec![0u8; len])
-    }
     fn landing(&self, key: u64, nbytes: usize) -> Result<Span> {
         let name = format!("landing-{key}");
         let held = self.bases.borrow().get(&name).copied();
@@ -156,69 +141,22 @@ impl DeviceIo for Fake {
         };
         Ok(Span::new(Address::at(base), nbytes))
     }
-    fn copy_rows_async(&self, copies: &[Copy]) -> Result<()> {
-        if !copies.is_empty() {
-            self.batches.set(self.batches.get() + 1);
-            self.rows.set(self.rows.get() + copies.len());
-        }
-        for copy in copies {
-            self.move_bytes(copy.from.at.raw(), copy.to.at.raw(), copy.from.len)?;
-        }
-        Ok(())
-    }
-    fn flush_copies(&self) -> Result<()> {
-        Ok(())
-    }
-    /// A batch is a loop over the runs: the harness has no arena.
-    fn read_entries(&self, nodes: &[GraphNode]) -> Result<Vec<Rows>> {
-        self.reads.set(self.reads.get() + 1);
-        self.widest.set(self.widest.get().max(nodes.len()));
-        nodes.iter().map(|node| self.read_tables(*node)).collect()
-    }
-    fn write_entries(&self, runs: &[(GraphNode, &Rows)]) -> Result<()> {
-        self.writes.set(self.writes.get() + 1);
-        self.widest.set(self.widest.get().max(runs.len()));
-        for (node, rows) in runs {
-            self.write_tables(*node, rows)?;
-        }
-        Ok(())
-    }
-    fn write_maps(&self, maps: &[(Region<'_>, &[u8])]) -> Result<()> {
-        if maps.is_empty() {
-            return Ok(());
-        }
-        self.maps.set(self.maps.get() + 1);
-        for (region, bytes) in maps {
-            self.write(*region, bytes)?;
-            let mut readback = vec![0u8; bytes.len()];
-            self.read(*region, &mut readback)?;
-            if readback != *bytes {
-                return Err(invalid(format!(
-                    "fake: slot map at {} +{} did not read back",
-                    region.alloc, region.at
-                )));
-            }
-        }
-        Ok(())
-    }
-    fn snapshot(
-        &self,
-        at: Region<'_>,
-        len: usize,
-        _stream: crate::runtime_core::driver::Handle,
-    ) -> Result<usize> {
-        let slot = self.next_snapshot.get() % 2;
-        self.next_snapshot.set(slot + 1);
+
+    fn snapshot(&self, at: Region<'_>, len: usize, _stream: Handle) -> Result<usize> {
+        let slot = self.next_counter.get() % 2;
+        self.next_counter.set(slot + 1);
         // The copy lands later, as the stream reaches it.
-        self.snapshots.borrow_mut()[slot] = Some((at.alloc.to_owned(), at.at, len));
+        self.counters.borrow_mut()[slot] = Some((at.alloc.to_owned(), at.at, len));
         self.journal.borrow_mut().push("snapshot");
         Ok(slot)
     }
+
     fn snapshot_ready(&self, _slot: usize) -> Result<bool> {
         Ok(!self.pending.get())
     }
+
     fn snapshot_into(&self, slot: usize, out: &mut Vec<u8>) -> Result<()> {
-        let held = self.snapshots.borrow();
+        let held = self.counters.borrow();
         let (alloc, at, len) = held[slot]
             .as_ref()
             .ok_or_else(|| invalid(format!("fake: no snapshot in slot {slot}")))?;
@@ -226,14 +164,45 @@ impl DeviceIo for Fake {
         out.resize(*len, 0);
         self.read(Region::new(alloc.as_str(), *at), out)
     }
-    fn zero_on(
-        &self,
-        at: Region<'_>,
-        len: usize,
-        _stream: crate::runtime_core::driver::Handle,
-    ) -> Result<()> {
+
+    fn zero_on(&self, at: Region<'_>, len: usize, _stream: Handle) -> Result<()> {
         self.zero(at, len)?;
         self.journal.borrow_mut().push("zero");
+        Ok(())
+    }
+
+    fn snapshot_tables(&self, nodes: &[GraphNode], _stream: Handle) -> Result<usize> {
+        let slot = self.next_table.get() % 2;
+        self.next_table.set(slot + 1);
+        self.tables.borrow_mut()[slot] = Some(nodes.to_vec());
+        self.journal.borrow_mut().push("tables");
+        Ok(slot)
+    }
+
+    fn tables_from(&self, slot: usize, nodes: &[GraphNode]) -> Result<Vec<Rows>> {
+        let held = self.tables.borrow();
+        let stored = held[slot]
+            .as_ref()
+            .ok_or_else(|| invalid(format!("fake: no tables in slot {slot}")))?;
+        if stored.len() != nodes.len() {
+            return Err(invalid("fake: table snapshot covers other nodes"));
+        }
+        nodes.iter().map(|node| self.read_tables(*node)).collect()
+    }
+
+    fn copy_on(&self, copies: &[Copy], _stream: Handle) -> Result<()> {
+        for copy in copies {
+            self.move_bytes(copy.from.at.raw(), copy.to.at.raw(), copy.from.len)?;
+        }
+        self.journal.borrow_mut().push("copy");
+        Ok(())
+    }
+
+    fn maps_on(&self, maps: &[(Region<'_>, &[u8])], _stream: Handle) -> Result<()> {
+        for (region, bytes) in maps {
+            self.write(*region, bytes)?;
+        }
+        self.journal.borrow_mut().push("map");
         Ok(())
     }
 }
@@ -349,7 +318,7 @@ fn setup_layers(count: u32, experts: u32, slots_in_vram: usize) -> (Fake, Contro
         stage_rows: 8,
         price: "miss".to_owned(),
     };
-    let row_bytes = 96; // 3 banks x 16 B + 6 aux x 8 B, see `layout`
+    let row_bytes = 96; // 3 banks x 16 B + 6 aux x 8 B, see `layout_at`
     static INSTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let map_path = std::env::temp_dir().join(format!(
         "flare-residency-test-{}-{}.map",
@@ -369,103 +338,20 @@ fn set_counts(fake: &Fake, layer: &LayerState, counts: &[u64]) {
 }
 
 #[test]
-fn a_skewed_layer_promotes_the_hottest_cold_expert() {
-    let (fake, mut controller) = setup(4, 1);
-    // Slot 0 holds expert 0; expert 3 is routed 100 times, everyone else once.
-    set_counts(&fake, &controller.layers[0], &[1, 1, 1, 100, 0]);
-    // One move spans three publications.
-    for _ in 0..2 {
-        assert_eq!(controller.tick(&fake).unwrap().unwrap().moves, 0);
-    }
-    let report = controller.tick(&fake).unwrap().unwrap();
-    assert_eq!(report.moves, 1, "{report:?}");
-    let mut map = [0u8; 16];
-    fake.read(Region::new("arena", MAP_OFFSET), &mut map).unwrap();
-    let entries: Vec<u32> = map
-        .chunks_exact(4)
-        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect();
-    assert_eq!(entries[3], 0, "expert 3 should own slot 0: {entries:?}");
-    let mut row = [0u8; 16];
-    fake.read(Region::new("bank-0", 0), &mut row).unwrap();
-    // The fake fills every bank row with `seed + slot + byte`.
-    assert_eq!(row[0], 0x40u8.wrapping_add(3), "slot 0 must hold slot 3's bytes");
-}
-
-#[test]
-fn one_batch_points_every_layer_of_the_tick() {
-    let (fake, mut controller) = setup_layers(2, 4, 1);
-    for layer in 0..2 {
-        set_counts(&fake, &controller.layers[layer], &[1, 1, 1, 100, 0]);
-    }
-    for _ in 0..4 {
-        controller.tick(&fake).unwrap().unwrap();
-    }
-    // Two phases write tables, and two layers settle in one write.
-    assert_eq!(fake.writes.get(), 2, "one write per phase, not per layer");
-    assert_eq!(fake.widest.get(), 2, "the batch carried both layers' nodes");
-    assert_eq!(fake.maps.get(), 1, "both layers' maps in one batch");
-    assert!(fake.reads.get() <= 5, "{} reads for four steps", fake.reads.get());
-}
-
-#[test]
-fn a_move_queues_two_row_transfers() {
-    let (fake, mut controller) = setup(4, 1);
-    set_counts(&fake, &controller.layers[0], &[1, 1, 1, 100, 0]);
-    for _ in 0..3 {
-        controller.tick(&fake).unwrap().unwrap();
-    }
-    // A move copies each block twice, never host to host.
-    assert_eq!(fake.batches.get(), 2, "two row batches per move");
-    assert_eq!(fake.rows.get(), 2 * EXL3_BLOCKS, "two transfers per block");
-}
-
-#[test]
-fn a_stable_layer_moves_nothing() {
-    let (fake, mut controller) = setup(4, 2);
-    set_counts(&fake, &controller.layers[0], &[5, 5, 5, 5, 0]);
-    let report = controller.tick(&fake).unwrap().unwrap();
-    assert_eq!(report.moves, 0);
-}
-
-#[test]
-fn counts_older_than_the_publish_period_are_ignored() {
-    let (fake, mut controller) = setup(4, 2);
-    controller.publish_every = 3;
-    set_counts(&fake, &controller.layers[0], &[1, 1, 1, 100, 0]);
-    // Only every third step is a publish.
-    for _ in 0..2 {
-        assert!(controller.tick(&fake).unwrap().is_none());
-        assert!(controller.tick(&fake).unwrap().is_none());
-        assert!(controller.tick(&fake).unwrap().is_some());
-    }
-}
-
-#[test]
-fn every_table_of_the_layer_follows_the_move() {
-    let (fake, mut controller) = setup(4, 1);
-    set_counts(&fake, &controller.layers[0], &[1, 1, 1, 100, 0]);
-    for _ in 0..3 {
-        controller.tick(&fake).unwrap().unwrap();
-    }
-    let layer = &controller.layers[0];
-    let rows = fake.read_tables(layer.tables[0]).unwrap();
-    let candidate = rows.expert(ExpertId::of(3)).unwrap();
-    let victim = rows.expert(ExpertId::of(0)).unwrap();
-    let places: Vec<_> = layer.layout.tables().collect();
-    assert_eq!(places.len(), EXL3_BLOCKS, "nine pointer blocks");
-    for (block, place) in places.iter().enumerate() {
-        let (offset, _) = place.row(Slot::of(0));
-        let device = fake.at(&place.alloc, offset).unwrap();
-        let (parked, _) = place.row(Slot::of(3));
-        let old = fake.at(&place.alloc, parked).unwrap();
-        assert_eq!(candidate[block], device, "block {block}: the expert names its slot");
-        assert_ne!(victim[block], device, "block {block}: the victim left the slot");
-        assert_ne!(victim[block], old, "block {block}: the victim sits on the free rows");
-        fake.resolve(victim[block], 8).expect("the victim names a live row");
-    }
-    // The rows the incoming expert left behind are the free rows for the next move.
-    assert!(layer.free.is_some(), "the settle must hand over the rows it vacated");
+fn counts_are_folded_by_expert_not_by_slot() {
+    let identity = crate::residency::LayerPlan::new((0..4).collect(), 2).unwrap();
+    let reversed = crate::residency::LayerPlan::new(vec![3, 2, 1, 0], 2).unwrap();
+    let scores = [10.0f32, 0.0, 0.0, 5.0];
+    let (total, miss, weights) = fold_layer(&identity, &scores);
+    assert_eq!((total, miss), (15.0, 5.0), "slot 3 sits outside the two resident slots");
+    assert_eq!(weights, vec![(0, 10.0), (3, 5.0)]);
+    let (total, miss, weights) = fold_layer(&reversed, &scores);
+    assert_eq!(
+        (total, miss),
+        (15.0, 5.0),
+        "residency is the slot boundary, not the expert number"
+    );
+    assert_eq!(weights, vec![(3, 10.0), (0, 5.0)], "slot 0 holds expert 3");
 }
 
 #[test]
@@ -491,8 +377,7 @@ fn a_pending_snapshot_keeps_the_window_open() {
     );
     fake.pending.set(false);
     assert!(controller.decode_step());
-    let window = controller.sample(&fake, std::ptr::null_mut()).unwrap();
-    assert!(window.is_some(), "the widened window closes once it lands");
+    assert!(controller.sample(&fake, std::ptr::null_mut()).unwrap().is_some());
     assert_eq!(*fake.journal.borrow(), ["snapshot", "zero", "snapshot", "zero"]);
 }
 
@@ -519,4 +404,59 @@ fn a_window_counts_only_the_traffic_inside_it() {
         .unwrap()
         .expect("a closed window");
     assert_eq!(empty.routes, 0.0);
+}
+
+/// Feed the policy skewed traffic until it asks for a move.
+fn decide_with(fake: &Fake, controller: &mut Controller) -> bool {
+    for _ in 0..8 {
+        assert!(controller.decode_step());
+        set_counts(fake, &controller.layers[0], &[1, 1, 1, 100, 0]);
+        controller.sample(fake, std::ptr::null_mut()).unwrap();
+        if controller.decide(fake, std::ptr::null_mut()).unwrap().is_some() {
+            return true;
+        }
+        controller.advance(fake, std::ptr::null_mut()).unwrap();
+    }
+    false
+}
+
+#[test]
+fn a_promotion_swaps_both_slots_rows_and_map() {
+    // Three of four slots in VRAM: the policy promotes the parked expert 3 over the
+    // resident expert 0. Rows are addressed by bank slot, never by router id.
+    let (fake, mut controller) = setup(4, 3);
+    assert!(decide_with(&fake, &mut controller), "the policy must ask for a move");
+    let node = controller.layers[0].tables[0];
+    let before = fake.read_tables(node).unwrap();
+    fake.pending.set(false);
+    let applied = controller.advance(&fake, std::ptr::null_mut()).unwrap();
+    assert_eq!(applied.moves, 1, "one promotion applied");
+    assert!(applied.bytes > 0, "the move copied rows");
+    let after = fake.read_tables(node).unwrap();
+    for block in 0..EXL3_BLOCKS {
+        for slot in 0..4usize {
+            // A slot keeps its own rows: a move exchanges the bytes they hold, and the
+            // slot map is what tells the kernel whose bytes are where.
+            assert_eq!(
+                after.slot(slot).unwrap()[block],
+                before.slot(slot).unwrap()[block],
+                "slot {slot} block {block} keeps its rows"
+            );
+        }
+    }
+    let layer = &controller.layers[0];
+    assert_eq!(layer.plan.expert(Slot::of(0)), Some(ExpertId::of(3)), "the plan swapped");
+    assert_eq!(layer.plan.expert(Slot::of(3)), Some(ExpertId::of(0)), "the plan swapped");
+    let mut map = vec![0u8; 16];
+    fake.read(Region::new("arena", MAP_OFFSET), &mut map).unwrap();
+    let slot_of = |expert: usize| u32::from_le_bytes(map[expert * 4..expert * 4 + 4].try_into().unwrap());
+    assert_eq!(slot_of(3), 0, "expert 3 is routed to slot 0");
+    assert_eq!(slot_of(0), 3, "expert 0 is routed to slot 3");
+    let journal = fake.journal.borrow();
+    let tail: Vec<&str> = journal[journal.len() - 4..].to_vec();
+    assert_eq!(
+        tail,
+        ["copy", "copy", "copy", "map"],
+        "rows land before the map names them"
+    );
 }

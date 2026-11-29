@@ -82,6 +82,19 @@ pub struct Access {
     pub flags: c_int,
 }
 
+/// `CUmemcpyAttributes`: source access order, source and destination location hints as
+/// `CUmemLocation {type, id}`, and flags.
+#[repr(C)]
+pub struct CopyAttributes {
+    pub source_order: c_int,
+    pub source_location: [c_int; 2],
+    pub destination_location: [c_int; 2],
+    pub flags: c_uint,
+}
+
+/// Copies reach the source in stream order.
+pub const SOURCE_ORDER_STREAM: c_int = 1;
+
 macro_rules! driver {
     ($($field:ident: $symbol:literal($($arg:ty),*) );* $(;)?) => {
         pub struct Driver {
@@ -148,6 +161,9 @@ driver! {
     download: "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
     copy_device: "cuMemcpyDtoD_v2"(u64, u64, usize);
     copy_device_async: "cuMemcpyDtoDAsync_v2"(u64, u64, usize, Handle);
+    memcpy_batch: "cuMemcpyBatchAsync_v2"(
+        *const u64, *const u64, *const usize, usize, *const CopyAttributes, *const usize, usize, Handle
+    );
     zero: "cuMemsetD8_v2"(u64, u8, usize);
     fill_async: "cuMemsetD8Async"(u64, u8, usize, Handle);
     module_load: "cuModuleLoadData"(*mut Handle, *const c_void);

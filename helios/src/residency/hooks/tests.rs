@@ -6,6 +6,7 @@
 //! The integrator against a fixed allocation map.
 
 use super::*;
+use super::graphs::reach;
 use crate::residency::layout::{LayerLayout, Settings};
 use std::collections::HashMap;
 

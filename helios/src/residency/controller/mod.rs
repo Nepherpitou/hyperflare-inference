@@ -12,48 +12,40 @@ mod span;
 
 pub use device::DeviceIo;
 pub use entries::{EXL3_BLOCKS, GraphNode, Rows};
-pub use layer::{LayerState, TickReport};
+pub use layer::LayerState;
 pub use span::{Address, Copy, Region, Span};
 
 use crate::Result;
 use crate::residency::{ExpertId, Slot, note};
+use crate::runtime_core::driver::Handle;
 
-use moves::{Point, capture, point, write_maps};
-
-/// One of the two publishes a move spans.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// The victim's rows are being vacated.
-    Vacate,
-    /// The incoming rows are settling.
-    Settle,
-}
-
-/// One move in flight.
-#[derive(Clone, Debug)]
-struct Flow {
-    expert: ExpertId,
-    victim: ExpertId,
-    ticket: u32,
-    host_slot: Slot,
-    device_slot: Slot,
-    graphs: Vec<GraphMove>,
-    /// The host rows this move writes.
-    free: [Span; EXL3_BLOCKS],
-    phase: Phase,
+/// The moves one decision approved, and the tables they were computed against.
+struct Decision {
+    /// The ring slot the tables were copied into.
+    slot: usize,
+    /// Each move with the layer it names.
+    moves: Vec<(usize, expert_residency::Move)>,
+    /// Every pointer table the moves need, layer by layer.
+    nodes: Vec<GraphNode>,
+    /// Where each move's layer starts in `nodes`.
+    starts: Vec<usize>,
 }
 
 /// Moves a layer may hold while one is in flight.
 const QUEUE_ROWS: usize = 8;
+
+/// What one step's advancement moved.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Applied {
+    pub moves: usize,
+    pub bytes: usize,
+}
 
 /// The residency controller: one per rank, driven at step boundaries.
 pub struct Controller {
     layers: Vec<LayerState>,
     policy: expert_residency::Residency,
     publish_every: u64,
-    steps: u64,
-    /// Publishes that moved at least one row.
-    publishes: u64,
     /// Decode steps since the controller was built.
     decodes: u64,
     /// The ring slot of the snapshot that opened the current window.
@@ -62,30 +54,29 @@ pub struct Controller {
     window_at: u64,
     /// The last window's bytes, kept between samples.
     counts: Vec<u8>,
+    /// The decision waiting for its table snapshot.
+    decision: Option<Decision>,
+    /// Moves approved while their layer already had one in this decision.
+    queue: Vec<Vec<expert_residency::Move>>,
+    /// Publishes that found a decision or a move still in flight.
+    deferred: u64,
     /// Whole-run totals, printed when the controller drops.
     total_moves: u64,
     total_bytes: u64,
-    quiet: u64,
-    /// Per layer, the move in flight.
-    flows: Vec<Option<Flow>>,
-    /// Moves approved while their layer was still mid-move.
-    queue: Vec<Vec<expert_residency::Move>>,
 }
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        if self.steps == 0 {
+        if self.decodes == 0 {
             return;
         }
-        let per_step = self.total_bytes as f64 / self.steps as f64;
         note(format!(
-            "session: {} steps, {} publishes, {} moves, {:.1} MB copied, {:.2} MB per step, {} quiet publishes",
-            self.steps,
-            self.steps / self.publish_every.max(1),
+            "session: {} decode steps, {} moves, {:.1} MB copied, {:.2} MB per step, {} deferred publishes",
+            self.decodes,
             self.total_moves,
             self.total_bytes as f64 / 1e6,
-            per_step / 1e6,
-            self.quiet
+            self.total_bytes as f64 / self.decodes as f64 / 1e6,
+            self.deferred
         ));
     }
 }
@@ -154,209 +145,16 @@ impl Controller {
             layers,
             policy,
             publish_every: publish_every.max(1),
-            steps: 0,
-            publishes: 0,
             decodes: 0,
             window: None,
             window_at: 0,
             counts: Vec::new(),
+            decision: None,
+            queue: (0..count).map(|_| Vec::new()).collect(),
+            deferred: 0,
             total_moves: 0,
             total_bytes: 0,
-            quiet: 0,
-            flows: (0..count).map(|_| None).collect(),
-            queue: (0..count).map(|_| Vec::new()).collect(),
         })
-    }
-
-    /// Begin one move for a layer.
-    fn start(
-        &mut self,
-        index: usize,
-        step: &expert_residency::Move,
-        io: &dyn DeviceIo,
-        entries: &[Rows],
-        queue: &mut Vec<Copy>,
-    ) -> Result<Option<usize>> {
-        if self.flows.get(index).is_none_or(|flow| flow.is_some()) {
-            return Ok(None);
-        }
-        let state = self
-            .layers
-            .get(index)
-            .ok_or_else(|| invalid(format!("policy asked for layer {index} it does not have")))?;
-        let expert = ExpertId::of(step.expert);
-        let victim = ExpertId::of(
-            step.victim
-                .ok_or_else(|| invalid(format!("layer {}: swap without a victim", step.layer)))?,
-        );
-        let device_slot = state.plan.slot_of(victim).ok_or_else(|| {
-            invalid(format!("layer {}: victim {victim} has no slot", step.layer))
-        })?;
-        let host_slot = state.plan.slot_of(expert).ok_or_else(|| {
-            invalid(format!("layer {}: expert {expert} has no slot", step.layer))
-        })?;
-        if device_slot.index() >= state.plan.slots_in_vram() {
-            return Ok(None);
-        }
-        let e0 = state.plan.expert(Slot::of(0));
-        let e1 = state.plan.expert(Slot::of(1));
-        let (Some(e0), Some(e1)) = (e0, e1) else {
-            return Ok(None);
-        };
-        let layer = state.layout.layer;
-        if entries.len() != state.tables.len() {
-            return Err(invalid(format!(
-                "layer {layer}: {} pointer nodes for {} graphs",
-                entries.len(),
-                state.tables.len()
-            )));
-        }
-        let first = entries
-            .first()
-            .ok_or_else(|| invalid(format!("layer {layer}: no captured graph")))?;
-        let (_, sizes) = capture(first, expert, e0, e1)?;
-        // The layer's free host rows.
-        let free = match state.free {
-            Some(free) => free,
-            None => {
-                let mut rows = Vec::with_capacity(EXL3_BLOCKS);
-                for (block, size) in sizes.iter().enumerate() {
-                    let key = ((layer as u64) << 16) | block as u64;
-                    rows.push(io.landing(key, *size)?);
-                }
-                rows.try_into()
-                    .map_err(|_| invalid("residency: pointer block count"))?
-            }
-        };
-        let mut graphs = Vec::with_capacity(state.tables.len());
-        let mut copies: Vec<Copy> = Vec::new();
-        for (node, rows) in state.tables.iter().zip(entries.iter()) {
-            let (incoming, _) = capture(rows, expert, e0, e1)?;
-            let victim_rows = capture(rows, victim, e0, e1)?.0;
-            for block in 0..EXL3_BLOCKS {
-                copies.push(Copy::new(victim_rows[block], free[block])?);
-            }
-            graphs.push(GraphMove {
-                node: *node,
-                incoming,
-                victim: victim_rows,
-            });
-        }
-        // Every captured graph points at the same rows: each pair once.
-        copies.sort_unstable();
-        copies.dedup();
-        queue.extend(copies);
-        self.flows[index] = Some(Flow {
-            expert,
-            victim,
-            ticket: step.ticket,
-            host_slot,
-            device_slot,
-            graphs,
-            free,
-            phase: Phase::Vacate,
-        });
-        Ok(Some(0))
-    }
-
-    pub fn steps(&self) -> u64 {
-        self.steps
-    }
-
-    /// One decode step; true on the step that closes a count window.
-    pub fn decode_step(&mut self) -> bool {
-        self.decodes += 1;
-        self.decodes % self.publish_every == 0
-    }
-
-    /// Close the window the last snapshot opened, and open the next one.
-    ///
-    /// A snapshot that has not landed keeps the window open: the step returns without
-    /// zeroing anything, so no traffic is dropped and the next window is wider.
-    pub fn sample(
-        &mut self,
-        io: &dyn DeviceIo,
-        stream: crate::runtime_core::driver::Handle,
-    ) -> Result<Option<Window>> {
-        let closed = match self.window {
-            Some(slot) if io.snapshot_ready(slot)? => {
-                let mut counts = std::mem::take(&mut self.counts);
-                io.snapshot_into(slot, &mut counts)?;
-                let window = self.report(&counts)?;
-                self.counts = counts;
-                Some(window)
-            }
-            Some(_) => return Ok(None),
-            None => None,
-        };
-        let (region, len) = self.counter_span()?;
-        let slot = io.snapshot(region, len, stream)?;
-        io.zero_on(region, len, stream)?;
-        self.window = Some(slot);
-        self.window_at = self.decodes;
-        Ok(closed)
-    }
-
-    /// Fold one window's bytes into routes and the share that lands outside VRAM.
-    fn report(&self, counts: &[u8]) -> Result<Window> {
-        let (region, _) = self.counter_span()?;
-        let mut window = Window {
-            steps: self.decodes - self.window_at,
-            routes: 0.0,
-            miss: 0.0,
-            worst: 0.0,
-            worst_layer: 0,
-            over: 0,
-        };
-        let mut miss = 0f64;
-        let mut ranked: Vec<(u32, f64)> = Vec::with_capacity(self.layers.len());
-        for state in &self.layers {
-            let at = state.counts.offset as usize - region.at;
-            let row = counts
-                .get(at..at + state.count_bytes())
-                .ok_or_else(|| invalid("residency window: counters shorter than the layout"))?;
-            let resident = state.plan.slots_in_vram();
-            let (mut layer_total, mut layer_miss) = (0f64, 0f64);
-            for (slot, chunk) in row.chunks_exact(8).enumerate() {
-                let weight = i64::from_le_bytes(chunk.try_into().unwrap()).max(0) as f64;
-                layer_total += weight;
-                if slot >= resident {
-                    layer_miss += weight;
-                }
-            }
-            window.routes += layer_total;
-            miss += layer_miss;
-            if layer_total > 0.0 {
-                let share = layer_miss / layer_total;
-                if share > window.worst {
-                    window.worst = share;
-                    window.worst_layer = state.layout.layer;
-                }
-                if share > 0.05 {
-                    window.over += 1;
-                }
-                ranked.push((state.layout.layer, share));
-            }
-        }
-        ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
-        let top: Vec<String> = ranked
-            .iter()
-            .take(5)
-            .map(|(layer, share)| format!("{layer}: {:.1}%", 100.0 * share))
-            .collect();
-        window.miss = if window.routes > 0.0 { miss / window.routes } else { 0.0 };
-        note(format!(
-            "window: {} steps, {:.0} routes/layer, miss {:.2}% (worst {:.2}% on layer {}), {} of {} layers above 5% [{}]",
-            window.steps,
-            window.routes / self.layers.len().max(1) as f64,
-            100.0 * window.miss,
-            100.0 * window.worst,
-            window.worst_layer,
-            window.over,
-            self.layers.len(),
-            top.join(", ")
-        ));
-        Ok(window)
     }
 
     pub fn layers(&self) -> &[LayerState] {
@@ -378,258 +176,356 @@ impl Controller {
         Ok(())
     }
 
-    /// Called after a replayed step completed.
-    pub fn tick(&mut self, io: &dyn DeviceIo) -> Result<Option<TickReport>> {
-        self.steps += 1;
-        if self.steps % self.publish_every != 0 {
+    /// One decode step; true on the step that closes a count window.
+    pub fn decode_step(&mut self) -> bool {
+        self.decodes += 1;
+        self.decodes % self.publish_every == 0
+    }
+
+    /// Close the window the last snapshot opened, and open the next one.
+    ///
+    /// A snapshot that has not landed keeps the window open: the step returns without
+    /// zeroing anything, so no traffic is dropped and the next window is wider.
+    pub fn sample(&mut self, io: &dyn DeviceIo, stream: Handle) -> Result<Option<Window>> {
+        let closed = match self.window {
+            Some(slot) if io.snapshot_ready(slot)? => {
+                let mut counts = std::mem::take(&mut self.counts);
+                io.snapshot_into(slot, &mut counts)?;
+                let window = self.fold(&counts)?;
+                self.counts = counts;
+                self.policy.note_step();
+                Some(window)
+            }
+            Some(_) => return Ok(None),
+            None => None,
+        };
+        let (region, len) = self.counter_span()?;
+        let slot = io.snapshot(region, len, stream)?;
+        io.zero_on(region, len, stream)?;
+        self.window = Some(slot);
+        self.window_at = self.decodes;
+        Ok(closed)
+    }
+
+    /// Approve at most one move per layer for the next step; extra moves wait in the
+    /// layer's queue, so a second move never reads tables the first one rewrote.
+    pub fn decide(&mut self, io: &dyn DeviceIo, stream: Handle) -> Result<Option<usize>> {
+        if self.decision.is_some() {
+            self.deferred += 1;
             return Ok(None);
         }
-        let started = std::time::Instant::now();
-        let mut report = TickReport {
-            step: self.steps,
-            layers: self.layers.len(),
-            ..TickReport::default()
-        };
-        // Fold this window's counts into the policy.
-        let audit = std::env::var_os("FLARE_COUNT_STATS").is_some() && self.publishes == 0;
-        let dump_path = std::env::var_os("FLARE_COUNT_DUMP");
-        let mut dumped: Vec<Vec<f32>> = Vec::new();
-        let mut worst_layer = 0u32;
-        let mut worst_miss = 0.0f64;
-        let counts = self.read_counts(io)?;
-        let counts_at = self.counter_span()?.0.at;
-        let flat: Vec<f32> = counts
-            .chunks_exact(8)
-            .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()).max(0) as f32)
-            .collect();
-        for (index, state) in self.layers.iter_mut().enumerate() {
-            let at = (state.counts.offset as usize - counts_at) / 8;
-            let scores = &flat[at..at + state.count_bytes() / 8];
-            let count = state.plan.count() as usize;
-            let slots = state.plan.slots_in_vram();
-            let mut resident = vec![false; count];
-            for slot in 0..count {
-                if let Some(expert) = state.plan.expert(Slot::of(slot)) {
-                    resident[expert.raw() as usize] = slot < slots;
-                }
-            }
-            let total: f64 = scores.iter().map(|&s| f64::from(s)).sum();
-            if total > 0.0 {
-                let miss: f64 = scores
-                    .iter()
-                    .enumerate()
-                    .filter(|(expert, _)| !resident[*expert])
-                    .map(|(_, &s)| f64::from(s))
-                    .sum();
-                let share = miss / total;
-                if share > worst_miss {
-                    worst_miss = share;
-                    worst_layer = state.layout.layer;
-                }
-            }
-            if dump_path.is_some() && self.publishes == 0 {
-                dumped.push(scores.to_vec());
-            }
-            if audit && index < 3 {
-                let total: f64 = scores.iter().map(|&s| f64::from(s)).sum();
-                let used = scores.iter().filter(|&&s| s > 0.0).count();
-                let peak = scores.iter().cloned().fold(0f32, f32::max);
-                note(format!(
-                    "counts layer {}: {total:.0} routed pairs, {used} experts used, peak {peak:.0}; one token routes to top-k of them, so a window of N tokens sums to N*k",
-                    state.layout.layer
-                ));
-            }
-            for (expert, weight) in scores.iter().enumerate() {
-                if *weight > 0.0 {
-                    self.policy.count_value(index as u32, expert as u32, *weight);
-                }
-            }
-        }
-        self.reset_counts(io)?;
-        if let (Some(path), false) = (dump_path, dumped.is_empty()) {
-            let body = serde_json::json!({ "counts": dumped });
-            match serde_json::to_vec(&body) {
-                Ok(bytes) => {
-                    if let Err(error) = std::fs::write(&path, bytes) {
-                        note(format!("counts dump failed: {error}"));
-                    } else {
-                        note(format!("dumped {} count rows to {}", dumped.len(), path.to_string_lossy()));
-                    }
-                }
-                Err(error) => note(format!("counts dump encode failed: {error}")),
-            }
-        }
-        self.policy.note_step();
-        report.counters = started.elapsed();
-        // Flush the previous publish's copies.
-        let mut applied = 0usize;
-        let mut copied = 0usize;
-        let drain_at = std::time::Instant::now();
-        if self.flows.iter().any(|flow| flow.is_some()) {
-            io.flush_copies()?;
-        }
-        report.drain = drain_at.elapsed();
-        let tables_at = std::time::Instant::now();
-        self.point_phases(io)?;
-        report.tables = tables_at.elapsed();
-        let copies_at = std::time::Instant::now();
-        // Every row this tick moves, in one batch.
-        let mut queue: Vec<Copy> = Vec::new();
-        let mut settled: Vec<usize> = Vec::new();
-        for index in 0..self.layers.len() {
-            let Some(flow) = self.flows[index].take() else {
-                continue;
-            };
-            match flow.phase {
-                Phase::Vacate => {
-                    queue.extend(
-                        flow.graphs
-                            .iter()
-                            .flat_map(|graph| {
-                                graph
-                                    .incoming
-                                    .iter()
-                                    .zip(&graph.victim)
-                                    .map(|(&from, &to)| Copy::new(from, to))
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    );
-                    self.flows[index] = Some(Flow { phase: Phase::Settle, ..flow });
-                }
-                Phase::Settle => {
-                    self.layers[index]
-                        .plan
-                        .swap(flow.host_slot, flow.device_slot)?;
-                    settled.push(index);
-                    self.layers[index].free = flow.graphs.first().map(|graph| graph.incoming);
-                    self.policy
-                        .complete(flow.ticket)
-                        .map_err(|error| invalid(format!("residency policy complete: {error}")))?;
-                    applied += 1;
-                }
-            }
-        }
-        let published: Vec<&LayerState> = settled.iter().map(|&index| &self.layers[index]).collect();
-        write_maps(io, &published)?;
-        report.copies = copies_at.elapsed();
-        let starts_at = std::time::Instant::now();
-        // A layer mid-move queues its next move instead of dropping it.
         let planned: Vec<expert_residency::Move> = self.policy.rebalance().to_vec();
-        let mut starting: Vec<Option<expert_residency::Move>> =
-            (0..self.layers.len()).map(|_| None).collect();
+        let mut chosen: Vec<(usize, expert_residency::Move)> = Vec::with_capacity(planned.len());
+        let mut taken = vec![false; self.layers.len()];
         for step in planned {
-            let index = step.layer as usize;
-            if index >= self.layers.len() {
+            let index = usize::try_from(step.layer)
+                .map_err(|_| invalid("residency: layer out of range"))?;
+            if self.layers.get(index).is_none() {
                 return Err(invalid(format!(
                     "policy asked for layer {} it does not have",
                     step.layer
                 )));
             }
-            if self.flows[index].is_some() || starting[index].is_some() {
-                if self.queue[index].len() < QUEUE_ROWS {
-                    self.queue[index].push(step);
+            if std::mem::replace(&mut taken[index], true) {
+                let queue = &mut self.queue[index];
+                if queue.len() < QUEUE_ROWS {
+                    queue.push(step);
                 }
                 continue;
             }
-            starting[index] = Some(step);
+            chosen.push((index, step));
         }
-        for index in 0..self.layers.len() {
-            if self.flows[index].is_some() || starting[index].is_some() {
+        // A layer whose earlier move waited out the last decision goes now.
+        for (index, queue) in self.queue.iter_mut().enumerate() {
+            if taken[index] {
                 continue;
             }
-            starting[index] = self.queue[index].pop();
+            if let Some(step) = queue.pop() {
+                taken[index] = true;
+                chosen.push((index, step));
+            }
         }
-        // One read for every move about to start.
+        if chosen.is_empty() {
+            return Ok(None);
+        }
         let mut nodes: Vec<GraphNode> = Vec::new();
-        for (index, step) in starting.iter().enumerate() {
-            if step.is_some() {
-                nodes.extend_from_slice(&self.layers[index].tables);
-            }
+        let mut starts = Vec::with_capacity(chosen.len());
+        for (index, _) in &chosen {
+            starts.push(nodes.len());
+            nodes.extend_from_slice(&self.layers[*index].tables);
         }
-        let entries = if nodes.is_empty() {
-            Vec::new()
-        } else {
-            io.read_entries(&nodes)?
-        };
-        let mut offset = 0usize;
-        for (index, step) in starting.into_iter().enumerate() {
-            let Some(step) = step else {
-                continue;
-            };
-            let count = self.layers[index].tables.len();
-            let rows = &entries[offset..offset + count];
-            offset += count;
-            match self.start(index, &step, io, rows, &mut queue)? {
-                Some(bytes) => copied += bytes,
-                None => self.queue[index].push(step),
-            }
+        if nodes.is_empty() {
+            return Ok(None);
         }
-        // The tick's whole row traffic leaves in one batch.
-        queue.sort_unstable();
-        queue.dedup();
-        copied += queue.iter().map(|copy| 2 * copy.from.len).sum::<usize>();
-        io.copy_rows_async(&queue)?;
-        report.starts = starts_at.elapsed();
-        report.moves = applied;
-        report.bytes = copied;
-        self.total_moves += report.moves as u64;
-        self.total_bytes += report.bytes as u64;
-        if report.moves == 0 {
-            self.quiet += 1;
-        }
-        report.elapsed = started.elapsed();
-        let stats = self.policy.stats();
-        note(format!(
-            "tick {}: {} layers, {} moves, {} B, served {:.1}% miss {:.1}% (worst {:.1}% on layer {worst_layer}), budget {:.0} sm_miss {:.5} keep {:.2}, moved {} rows, {} B/rebalance, rejected {:?}, split counters {:?} drain {:?} tables {:?} copies {:?} starts {:?} in {:?}",
-            report.step,
-            report.layers,
-            report.moves,
-            report.bytes,
-            100.0 * stats.served,
-            100.0 * stats.miss_last,
-            100.0 * stats.miss_worst,
-            stats.budget,
-            stats.sm_miss,
-            stats.hot_keep,
-            stats.moved,
-            report.bytes,
-            stats.rejected,
-            report.counters,
-            report.drain,
-            report.tables,
-            report.copies,
-            report.starts,
-            report.elapsed
-        ));
-        if report.moves == 0 {
-            return Ok(Some(report));
-        }
-        self.publishes += 1;
-        Ok(Some(report))
+        let slot = io.snapshot_tables(&nodes, stream)?;
+        let count = chosen.len();
+        self.decision = Some(Decision {
+            slot,
+            moves: chosen,
+            nodes,
+            starts,
+        });
+        Ok(Some(count))
     }
 
-    /// Point every in-flight expert at the rows its phase's copies landed.
-    fn point_phases(&self, io: &dyn DeviceIo) -> Result<()> {
-        let mut points: Vec<Point<'_>> = Vec::new();
-        for flow in self.flows.iter().flatten() {
-            let expert = match flow.phase {
-                Phase::Vacate => flow.victim,
-                Phase::Settle => flow.expert,
+    /// Apply the approved moves as soon as their table snapshot has landed.
+    ///
+    /// Everything the move needs is queued on one stream, so the pointer writes are
+    /// ordered after the row copies they publish, and no step has to wait.
+    pub fn advance(&mut self, io: &dyn DeviceIo, stream: Handle) -> Result<Applied> {
+        let Some(decision) = self.decision.take() else {
+            return Ok(Applied::default());
+        };
+        if !io.snapshot_ready(decision.slot)? {
+            self.decision = Some(decision);
+            return Ok(Applied::default());
+        }
+        let entries = io.tables_from(decision.slot, &decision.nodes)?;
+        // Two batches, never one: the victim's rows must reach the landing rows before
+        // the incoming expert overwrites them, and a batch guarantees no order inside.
+        let mut vacate: Vec<Copy> = Vec::new();
+        let mut settle: Vec<Copy> = Vec::new();
+        let mut restore: Vec<Copy> = Vec::new();
+        let mut maps: Vec<(String, usize, Vec<u8>)> = Vec::new();
+        let mut settled = 0usize;
+        let mut skipped: Vec<u32> = Vec::new();
+        for (position, (index, step)) in decision.moves.iter().enumerate() {
+            let start = decision.starts[position];
+            let state = &mut self.layers[*index];
+            let layer = state.layout.layer;
+            let expert = ExpertId::of(step.expert);
+            let victim = ExpertId::of(step.victim.ok_or_else(|| {
+                invalid(format!("layer {layer}: swap without a victim"))
+            })?);
+            let (Some(device_slot), Some(host_slot)) =
+                (state.plan.slot_of(victim), state.plan.slot_of(expert))
+            else {
+                skipped.push(step.ticket);
+                continue;
             };
-            for graph in &flow.graphs {
-                let rows = match flow.phase {
-                    Phase::Vacate => &flow.free,
-                    Phase::Settle => &graph.victim,
-                };
-                points.push(Point {
-                    node: graph.node,
-                    expert,
-                    rows,
-                });
+            if device_slot.index() >= state.plan.slots_in_vram() {
+                skipped.push(step.ticket);
+                continue;
+            }
+            if state.tables.is_empty() {
+                skipped.push(step.ticket);
+                continue;
+            }
+            // The nine arrays are slot-indexed and one stride apart per slot, so two
+            // slots of the untouched arrangement give every block's row size.
+            let sizes = match state.sizes {
+                Some(sizes) => sizes,
+                None => {
+                    let measured = moves::sizes(&entries[start], 0, 1)?;
+                    if measured.iter().any(|size| *size == 0) {
+                        skipped.push(step.ticket);
+                        continue;
+                    }
+                    state.sizes = Some(measured);
+                    measured
+                }
+            };
+            let staging = match state.staging {
+                Some(staging) => staging,
+                None => {
+                    let mut rows = Vec::with_capacity(EXL3_BLOCKS);
+                    for (block, size) in sizes.iter().enumerate() {
+                        let key = ((layer as u64) << 16) | block as u64;
+                        rows.push(io.landing(key, *size)?);
+                    }
+                    let rows: [Span; EXL3_BLOCKS] = rows
+                        .try_into()
+                        .map_err(|_| invalid("residency: pointer block count"))?;
+                    state.staging = Some(rows);
+                    rows
+                }
+            };
+            for graph in 0..state.tables.len() {
+                let rows = &entries[start + graph];
+                let moving = moves::spans(&moves::row(rows, host_slot.index())?, &sizes);
+                let victim_rows = moves::spans(&moves::row(rows, device_slot.index())?, &sizes);
+                for block in 0..EXL3_BLOCKS {
+                    vacate.push(Copy::new(victim_rows[block], staging[block])?);
+                    settle.push(Copy::new(moving[block], victim_rows[block])?);
+                    restore.push(Copy::new(staging[block], moving[block])?);
+                }
+            }
+            state.plan.swap(host_slot, device_slot)?;
+            self.policy
+                .complete(step.ticket)
+                .map_err(|error| invalid(format!("residency policy complete: {error}")))?;
+            match slot_map(state) {
+                Some(map) => maps.push((
+                    state.layout.hot_map.alloc.clone(),
+                    state.layout.hot_map.offset as usize,
+                    map,
+                )),
+                None => eprintln!(
+                    "[residency] map: layer {layer} is not a permutation, left as it was"
+                ),
+            }
+            settled += 1;
+        }
+        // A move this plan cannot place must still leave the policy, or no decision ever
+        // follows it.
+        for ticket in skipped {
+            self.policy
+                .complete(ticket)
+                .map_err(|error| invalid(format!("residency policy complete: {error}")))?;
+        }
+        if vacate.is_empty() && settle.is_empty() {
+            return Ok(Applied {
+                moves: settled,
+                bytes: 0,
+            });
+        }
+        vacate.sort_unstable();
+        vacate.dedup();
+        settle.sort_unstable();
+        settle.dedup();
+        restore.sort_unstable();
+        restore.dedup();
+        let bytes = vacate
+            .iter()
+            .chain(&settle)
+            .chain(&restore)
+            .map(|copy| copy.from.len)
+            .sum::<usize>();
+        io.copy_on(&vacate, stream)?;
+        io.copy_on(&settle, stream)?;
+        io.copy_on(&restore, stream)?;
+        // The pointers never change: a swap exchanges what each slot's rows hold, and the
+        // map is what names the expert behind a slot.
+        let written: Vec<(Region<'_>, &[u8])> = maps
+            .iter()
+            .map(|(alloc, at, bytes)| (Region::new(alloc.as_str(), *at), bytes.as_slice()))
+            .collect();
+        if !written.is_empty() {
+            io.maps_on(&written, stream)?;
+        }
+        self.total_moves += settled as u64;
+        self.total_bytes += bytes as u64;
+        Ok(Applied {
+            moves: settled,
+            bytes,
+        })
+    }
+
+    /// Fold one window's bytes into routes and the share that lands outside VRAM, and
+    /// hand every expert's weight to the policy.
+    fn fold(&mut self, counts: &[u8]) -> Result<Window> {
+        let start = {
+            let (region, _) = self.counter_span()?;
+            region.at
+        };
+        let mut window = Window {
+            steps: self.decodes - self.window_at,
+            ..Window::default()
+        };
+        let mut miss = 0f64;
+        let mut ranked: Vec<(u32, f64)> = Vec::with_capacity(self.layers.len());
+        for (index, state) in self.layers.iter_mut().enumerate() {
+            let at = state.counts.offset as usize - start;
+            let row = counts
+                .get(at..at + state.count_bytes())
+                .ok_or_else(|| invalid("residency window: counters shorter than the layout"))?;
+            let scores: Vec<f32> = row
+                .chunks_exact(8)
+                .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()).max(0) as f32)
+                .collect();
+            let (total, layer_miss, weights) = fold_layer(&state.plan, &scores);
+            window.routes += total;
+            miss += layer_miss;
+            if total > 0.0 {
+                let share = layer_miss / total;
+                if share > window.worst {
+                    window.worst = share;
+                    window.worst_layer = state.layout.layer;
+                }
+                if share > 0.05 {
+                    window.over += 1;
+                }
+                ranked.push((state.layout.layer, share));
+            }
+            for (expert, weight) in weights {
+                self.policy.count_value(index as u32, expert, weight);
             }
         }
-        point(io, &points)
+        ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+        let top: Vec<String> = ranked
+            .iter()
+            .take(5)
+            .map(|(layer, share)| format!("{layer}: {:.1}%", 100.0 * share))
+            .collect();
+        window.miss = if window.routes > 0.0 {
+            miss / window.routes
+        } else {
+            0.0
+        };
+        note(format!(
+            "window: {} steps, {:.0} routes/layer, miss {:.2}% (worst {:.2}% on layer {}), {} of {} layers above 5% [{}]",
+            window.steps,
+            window.routes / self.layers.len().max(1) as f64,
+            100.0 * window.miss,
+            100.0 * window.worst,
+            window.worst_layer,
+            window.over,
+            self.layers.len(),
+            top.join(", ")
+        ));
+        Ok(window)
     }
+}
+
+/// One layer's slot map: expert id → slot, four bytes each.
+///
+/// The map is what the kernel routes by, so it may only ever be a permutation: two
+/// experts on one slot share a route counter and overflow the job table, and a missing
+/// expert silently lands on slot 0. A plan that is not one leaves the map alone.
+fn slot_map(state: &LayerState) -> Option<Vec<u8>> {
+    let count = state.plan.count();
+    let mut map = vec![0u8; count * 4];
+    let mut seen = vec![false; count];
+    for slot in 0..count {
+        let Some(expert) = state.plan.expert(Slot::of(slot)) else {
+            continue;
+        };
+        let expert = expert.raw() as usize;
+        if expert >= count || std::mem::replace(&mut seen[expert], true) {
+            return None;
+        }
+        let at = expert * 4;
+        map[at..at + 4].copy_from_slice(&(slot as u32).to_le_bytes());
+    }
+    if seen.iter().any(|mapped| !mapped) {
+        return None;
+    }
+    Some(map)
+}
+
+/// One layer's counter row folded by expert: routed pairs, the share that lands outside
+/// VRAM, and the weights the policy keeps.
+///
+/// The row is slot-indexed: slot `s` holds `plan.expert(s)`, and residency is `s` below
+/// the plan's VRAM prefix, not the expert's number.
+fn fold_layer(plan: &crate::residency::LayerPlan, scores: &[f32]) -> (f64, f64, Vec<(u32, f32)>) {
+    let slots = plan.slots_in_vram();
+    let (mut total, mut miss) = (0f64, 0f64);
+    let mut weights = Vec::with_capacity(scores.len());
+    for (slot, &weight) in scores.iter().enumerate() {
+        if weight <= 0.0 {
+            continue;
+        }
+        let Some(expert) = plan.expert(Slot::of(slot)) else {
+            continue;
+        };
+        total += f64::from(weight);
+        if slot >= slots {
+            miss += f64::from(weight);
+        }
+        weights.push((expert.raw(), weight));
+    }
+    (total, miss, weights)
 }
 
 /// One closed count window: the steps it spans and what they routed.
@@ -647,22 +543,9 @@ pub struct Window {
     pub over: usize,
 }
 
-/// One graph's share of a move: the two experts' rows and the landing rows, one span
-/// per pointer block.
-#[derive(Clone, Debug)]
-struct GraphMove {
-    node: GraphNode,
-    /// The incoming expert's rows: its host rows.
-    incoming: [Span; EXL3_BLOCKS],
-    /// The victim's rows: its device rows.
-    victim: [Span; EXL3_BLOCKS],
-}
-
 fn invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::from(message.into())
 }
 
 #[cfg(test)]
 mod tests;
-
-

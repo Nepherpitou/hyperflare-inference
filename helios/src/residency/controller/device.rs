@@ -5,40 +5,15 @@
 
 use super::{Copy, GraphNode, Region, Rows, Span};
 use crate::Result;
+use crate::runtime_core::driver::Handle;
 
 /// Byte access to the device as the controller needs it.
 pub trait DeviceIo {
-    fn read(&self, at: Region<'_>, bytes: &mut [u8]) -> Result<()>;
-    fn write(&self, at: Region<'_>, bytes: &[u8]) -> Result<()>;
-    /// Zero `len` bytes from the region's first byte in one call.
-    fn zero(&self, at: Region<'_>, len: usize) -> Result<()>;
     /// A pinned host row this engine owns under `key`, at least `nbytes` long.
     fn landing(&self, key: u64, nbytes: usize) -> Result<Span>;
 
-    /// Create the copy paths.
-    fn warm(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Queue copies of equal-length ranges and return before they land.
-    fn copy_rows_async(&self, copies: &[Copy]) -> Result<()>;
-
-    /// Wait for every copy queued by `copy_rows_async`.
-    fn flush_copies(&self) -> Result<()>;
-
-    /// Every graph's node, read in one batch as rows per expert.
-    fn read_entries(&self, nodes: &[GraphNode]) -> Result<Vec<Rows>>;
-
-    /// The same nodes written in one batch.
-    fn write_entries(&self, runs: &[(GraphNode, &Rows)]) -> Result<()>;
-
-    /// Every layer's `hot_map` written and read back in one batch each way.
-    fn write_maps(&self, maps: &[(Region<'_>, &[u8])]) -> Result<()>;
-
-    /// Copy the span into pinned host memory on `stream` and record the event that guards
-    /// it; returns the ring slot the copy landed in.
-    fn snapshot(&self, at: Region<'_>, len: usize, stream: crate::runtime_core::driver::Handle)
-        -> Result<usize>;
+    /// Copy the counter span into a pinned slot on `stream`; returns the slot.
+    fn snapshot(&self, at: Region<'_>, len: usize, stream: Handle) -> Result<usize>;
 
     /// True once the slot's copy has landed.
     fn snapshot_ready(&self, slot: usize) -> Result<bool>;
@@ -47,6 +22,17 @@ pub trait DeviceIo {
     fn snapshot_into(&self, slot: usize, out: &mut Vec<u8>) -> Result<()>;
 
     /// Zero the span in `stream` order, after any snapshot already queued on it.
-    fn zero_on(&self, at: Region<'_>, len: usize, stream: crate::runtime_core::driver::Handle)
-        -> Result<()>;
+    fn zero_on(&self, at: Region<'_>, len: usize, stream: Handle) -> Result<()>;
+
+    /// Copy the graphs' pointer tables into a pinned slot on `stream`; returns the slot.
+    fn snapshot_tables(&self, nodes: &[GraphNode], stream: Handle) -> Result<usize>;
+
+    /// The slot parsed back into one `Rows` per node, in the same order.
+    fn tables_from(&self, slot: usize, nodes: &[GraphNode]) -> Result<Vec<Rows>>;
+
+    /// Queue row copies on `stream`.
+    fn copy_on(&self, copies: &[Copy], stream: Handle) -> Result<()>;
+
+    /// Queue every layer's `hot_map` on `stream`.
+    fn maps_on(&self, maps: &[(Region<'_>, &[u8])], stream: Handle) -> Result<()>;
 }
