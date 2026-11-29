@@ -142,12 +142,14 @@ driver! {
     stream_destroy: "cuStreamDestroy_v2"(Handle);
     event_create: "cuEventCreate"(*mut Handle, c_uint);
     event_record: "cuEventRecord"(Handle, Handle);
+    event_query: "cuEventQuery"(Handle);
     event_sync: "cuEventSynchronize"(Handle);
     event_destroy: "cuEventDestroy_v2"(Handle);
     download: "cuMemcpyDtoH_v2"(*mut c_void, u64, usize);
     copy_device: "cuMemcpyDtoD_v2"(u64, u64, usize);
     copy_device_async: "cuMemcpyDtoDAsync_v2"(u64, u64, usize, Handle);
     zero: "cuMemsetD8_v2"(u64, u8, usize);
+    fill_async: "cuMemsetD8Async"(u64, u8, usize, Handle);
     module_load: "cuModuleLoadData"(*mut Handle, *const c_void);
     module_global: "cuModuleGetGlobal_v2"(*mut u64, *mut usize, Handle, *const c_char);
     module_unload: "cuModuleUnload"(Handle);

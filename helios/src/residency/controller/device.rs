@@ -34,4 +34,19 @@ pub trait DeviceIo {
 
     /// Every layer's `hot_map` written and read back in one batch each way.
     fn write_maps(&self, maps: &[(Region<'_>, &[u8])]) -> Result<()>;
+
+    /// Copy the span into pinned host memory on `stream` and record the event that guards
+    /// it; returns the ring slot the copy landed in.
+    fn snapshot(&self, at: Region<'_>, len: usize, stream: crate::runtime_core::driver::Handle)
+        -> Result<usize>;
+
+    /// True once the slot's copy has landed.
+    fn snapshot_ready(&self, slot: usize) -> Result<bool>;
+
+    /// The slot's bytes, copied out of pinned memory.
+    fn snapshot_into(&self, slot: usize, out: &mut Vec<u8>) -> Result<()>;
+
+    /// Zero the span in `stream` order, after any snapshot already queued on it.
+    fn zero_on(&self, at: Region<'_>, len: usize, stream: crate::runtime_core::driver::Handle)
+        -> Result<()>;
 }

@@ -61,6 +61,89 @@ impl Drop for Landing {
     }
 }
 
+/// `cuEventQuery`'s "not yet reached" status.
+const CUDA_ERROR_NOT_READY: std::ffi::c_int = 600;
+
+/// One counter snapshot: pinned host bytes and the event that guards their landing.
+struct Snapshot {
+    driver: Arc<Driver>,
+    host: Handle,
+    /// Device alias of `host`.
+    device: u64,
+    event: Handle,
+    nbytes: usize,
+}
+
+impl Snapshot {
+    /// Allocate `nbytes` of pinned, device-visible host memory and the event that gates it.
+    fn new(driver: &Arc<Driver>, nbytes: usize) -> Result<Self> {
+        let mut host = null_mut();
+        driver.check("cuMemHostAlloc(residency snapshot)", unsafe {
+            (driver.host_allocate)(&mut host, nbytes, 0x03)
+        })?;
+        let mut device = 0u64;
+        let mut event = null_mut();
+        let mapped = driver.check("cuMemHostGetDevicePointer_v2 (residency snapshot)", unsafe {
+            (driver.host_device)(&mut device, host, 0)
+        });
+        let created = mapped.and_then(|()| {
+            driver.check("cuEventCreate(residency snapshot)", unsafe {
+                (driver.event_create)(&mut event, 0)
+            })
+        });
+        if let Err(error) = created {
+            // SAFETY: each handle came from the call just before it.
+            unsafe {
+                if !event.is_null() {
+                    (driver.event_destroy)(event);
+                }
+                (driver.host_free)(host);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            driver: Arc::clone(driver),
+            host,
+            device,
+            event,
+            nbytes,
+        })
+    }
+
+    /// True once the copy the event guards has landed.
+    fn ready(&self) -> Result<bool> {
+        match unsafe { (self.driver.event_query)(self.event) } {
+            0 => Ok(true),
+            CUDA_ERROR_NOT_READY => Ok(false),
+            code => Err(invalid(format!(
+                "cuEventQuery(residency snapshot) failed with {code}"
+            ))),
+        }
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        // SAFETY: both handles were created by this owner and are freed once.
+        unsafe {
+            (self.driver.event_destroy)(self.event);
+            (self.driver.host_free)(self.host);
+        }
+    }
+}
+
+// SAFETY: the buffer belongs to this process's context and the owner serializes use.
+unsafe impl Send for Snapshot {}
+// SAFETY: as above.
+unsafe impl Sync for Snapshot {}
+
+/// The counter snapshots: two pinned rows, each guarded by its own event.
+#[derive(Default)]
+struct Snapshots {
+    slots: [Option<Snapshot>; 2],
+    next: usize,
+}
+
 /// Resolves allocation names and copies against the owning CUDA context.
 pub struct DriverIo {
     driver: Arc<Driver>,
@@ -77,6 +160,8 @@ pub struct DriverIo {
     tables: Mutex<Option<crate::cuda::Stream>>,
     /// One landing row per layer, in pinned host memory.
     landings: Mutex<HashMap<u64, Landing>>,
+    /// The counter snapshots, taken once per publish.
+    snapshots: Mutex<Snapshots>,
 }
 
 impl DriverIo {
@@ -112,6 +197,7 @@ impl DriverIo {
             stream: Mutex::new(None),
             tables: Mutex::new(None),
             landings: Mutex::new(HashMap::new()),
+            snapshots: Mutex::new(Snapshots::default()),
         })
     }
 
@@ -454,6 +540,78 @@ impl DeviceIo for DriverIo {
         })
     }
 
+    fn snapshot(&self, at: Region<'_>, len: usize, stream: Handle) -> Result<usize> {
+        let address = self.locate(at, len)?;
+        self.bind()?;
+        let mut held = self
+            .snapshots
+            .lock()
+            .map_err(|_| invalid("residency io: snapshots poisoned"))?;
+        let slot = held.next % 2;
+        let occupied = match &held.slots[slot] {
+            Some(snapshot) => snapshot.ready()?,
+            None => false,
+        };
+        if held.slots[slot].is_some() && !occupied {
+            return Err(invalid("residency io: snapshot slot still pending"));
+        }
+        if held.slots[slot].as_ref().is_none_or(|snapshot| snapshot.nbytes < len) {
+            held.slots[slot] = Some(Snapshot::new(&self.driver, len)?);
+        }
+        let snapshot = held.slots[slot].as_mut().expect("just ensured");
+        // SAFETY: the pinned row outlives the copy, and the event gates its reuse until
+        // the slot is read out.
+        unsafe {
+            self.driver.check(
+                "cuMemcpyDtoDAsync_v2 (residency snapshot)",
+                (self.driver.copy_device_async)(snapshot.device, address.raw(), len, stream),
+            )?;
+            self.driver.check(
+                "cuEventRecord (residency snapshot)",
+                (self.driver.event_record)(snapshot.event, stream),
+            )?;
+        }
+        held.next += 1;
+        Ok(slot)
+    }
+
+    fn snapshot_ready(&self, slot: usize) -> Result<bool> {
+        let held = self
+            .snapshots
+            .lock()
+            .map_err(|_| invalid("residency io: snapshots poisoned"))?;
+        match held.slots.get(slot).and_then(Option::as_ref) {
+            Some(snapshot) => snapshot.ready(),
+            None => Ok(false),
+        }
+    }
+
+    fn snapshot_into(&self, slot: usize, out: &mut Vec<u8>) -> Result<()> {
+        let held = self
+            .snapshots
+            .lock()
+            .map_err(|_| invalid("residency io: snapshots poisoned"))?;
+        let Some(snapshot) = held.slots.get(slot).and_then(Option::as_ref) else {
+            return Err(invalid(format!("residency io: no snapshot in slot {slot}")));
+        };
+        // SAFETY: the bytes belong to this process, and the event says the copy landed.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(snapshot.host.cast::<u8>(), snapshot.nbytes)
+        };
+        out.clear();
+        out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn zero_on(&self, at: Region<'_>, len: usize, stream: Handle) -> Result<()> {
+        let address = self.locate(at, len)?;
+        self.bind()?;
+        // SAFETY: the range belongs to this context; the stream orders it after every
+        // copy already queued there.
+        self.driver.check("cuMemsetD8Async (residency counts)", unsafe {
+            (self.driver.fill_async)(address.raw(), 0, len, stream)
+        })
+    }
 }
 
 fn invalid(message: impl Into<String>) -> crate::Error {

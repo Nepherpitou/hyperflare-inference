@@ -54,6 +54,14 @@ pub struct Controller {
     steps: u64,
     /// Publishes that moved at least one row.
     publishes: u64,
+    /// Decode steps since the controller was built.
+    decodes: u64,
+    /// The ring slot of the snapshot that opened the current window.
+    window: Option<usize>,
+    /// The decode-step number the window opened at.
+    window_at: u64,
+    /// The last window's bytes, kept between samples.
+    counts: Vec<u8>,
     /// Whole-run totals, printed when the controller drops.
     total_moves: u64,
     total_bytes: u64,
@@ -148,6 +156,10 @@ impl Controller {
             publish_every: publish_every.max(1),
             steps: 0,
             publishes: 0,
+            decodes: 0,
+            window: None,
+            window_at: 0,
+            counts: Vec::new(),
             total_moves: 0,
             total_bytes: 0,
             quiet: 0,
@@ -249,6 +261,93 @@ impl Controller {
 
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    /// One decode step; true on the step that closes a count window.
+    pub fn decode_step(&mut self) -> bool {
+        self.decodes += 1;
+        self.decodes % self.publish_every == 0
+    }
+
+    /// Close the window the last snapshot opened, and open the next one.
+    ///
+    /// A snapshot that has not landed keeps the window open: the step returns without
+    /// zeroing anything, so no traffic is dropped and the next window is wider.
+    pub fn sample(
+        &mut self,
+        io: &dyn DeviceIo,
+        stream: crate::runtime_core::driver::Handle,
+    ) -> Result<Option<Window>> {
+        let closed = match self.window {
+            Some(slot) if io.snapshot_ready(slot)? => {
+                let mut counts = std::mem::take(&mut self.counts);
+                io.snapshot_into(slot, &mut counts)?;
+                let window = self.report(&counts)?;
+                self.counts = counts;
+                Some(window)
+            }
+            Some(_) => return Ok(None),
+            None => None,
+        };
+        let (region, len) = self.counter_span()?;
+        let slot = io.snapshot(region, len, stream)?;
+        io.zero_on(region, len, stream)?;
+        self.window = Some(slot);
+        self.window_at = self.decodes;
+        Ok(closed)
+    }
+
+    /// Fold one window's bytes into routes and the share that lands outside VRAM.
+    fn report(&self, counts: &[u8]) -> Result<Window> {
+        let (region, _) = self.counter_span()?;
+        let mut window = Window {
+            steps: self.decodes - self.window_at,
+            routes: 0.0,
+            miss: 0.0,
+            worst: 0.0,
+            worst_layer: 0,
+            over: 0,
+        };
+        let mut miss = 0f64;
+        for state in &self.layers {
+            let at = state.counts.offset as usize - region.at;
+            let row = counts
+                .get(at..at + state.count_bytes())
+                .ok_or_else(|| invalid("residency window: counters shorter than the layout"))?;
+            let resident = state.plan.slots_in_vram();
+            let (mut layer_total, mut layer_miss) = (0f64, 0f64);
+            for (slot, chunk) in row.chunks_exact(8).enumerate() {
+                let weight = i64::from_le_bytes(chunk.try_into().unwrap()).max(0) as f64;
+                layer_total += weight;
+                if slot >= resident {
+                    layer_miss += weight;
+                }
+            }
+            window.routes += layer_total;
+            miss += layer_miss;
+            if layer_total > 0.0 {
+                let share = layer_miss / layer_total;
+                if share > window.worst {
+                    window.worst = share;
+                    window.worst_layer = state.layout.layer;
+                }
+                if share > 0.05 {
+                    window.over += 1;
+                }
+            }
+        }
+        window.miss = if window.routes > 0.0 { miss / window.routes } else { 0.0 };
+        note(format!(
+            "window: {} steps, {:.0} routes/layer, miss {:.2}% (worst {:.2}% on layer {}), {} of {} layers above 5%",
+            window.steps,
+            window.routes / self.layers.len().max(1) as f64,
+            100.0 * window.miss,
+            100.0 * window.worst,
+            window.worst_layer,
+            window.over,
+            self.layers.len()
+        ));
+        Ok(window)
     }
 
     pub fn layers(&self) -> &[LayerState] {
@@ -522,6 +621,21 @@ impl Controller {
         }
         point(io, &points)
     }
+}
+
+/// One closed count window: the steps it spans and what they routed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Window {
+    pub steps: u64,
+    /// Routes summed over every layer.
+    pub routes: f64,
+    /// Share of those routes that landed outside VRAM.
+    pub miss: f64,
+    /// The least resident layer's share.
+    pub worst: f64,
+    pub worst_layer: u32,
+    /// Layers whose share was above 5 %.
+    pub over: usize,
 }
 
 /// One graph's share of a move: the two experts' rows and the landing rows, one span

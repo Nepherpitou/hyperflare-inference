@@ -647,8 +647,36 @@ impl Hooks for Residency {
     }
 
     fn on_step_end(&mut self, ctx: &StepEnd<'_>) -> Result<()> {
+        let at = std::time::Instant::now();
         if ctx.idle {
             self.idle += 1;
+        }
+        let mut publish = false;
+        let mut sampled = 0u128;
+        if matches!(
+            ctx.start.kind,
+            crate::execution::GraphKind::Decode | crate::execution::GraphKind::Speculative
+        ) {
+            publish = self
+                .controller
+                .as_mut()
+                .is_some_and(|controller| controller.decode_step());
+            if publish {
+                let sample = std::time::Instant::now();
+                if let (Some(io), Some(controller)) = (self.io.clone(), self.controller.as_mut()) {
+                    controller.sample(io.as_ref(), ctx.start.stream)?;
+                }
+                sampled = sample.elapsed().as_nanos();
+            }
+        }
+        if publish {
+            let spent = at.elapsed().as_nanos();
+            note(format!(
+                "publish: on_step_end {:.1} µs, of it sample {:.1} µs, {} rows",
+                spent as f64 / 1e3,
+                sampled as f64 / 1e3,
+                ctx.rows,
+            ));
         }
         if self.steps % 200 == 0 {
             note(format!(

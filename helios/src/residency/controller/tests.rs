@@ -23,6 +23,13 @@ struct Fake {
     rows: std::cell::Cell<usize>,
     /// Map batches.
     maps: std::cell::Cell<usize>,
+    /// Counter snapshots: the range each slot copies when its event lands.
+    snapshots: RefCell<[Option<(String, usize, usize)>; 2]>,
+    next_snapshot: std::cell::Cell<usize>,
+    /// Set when a snapshot must look unfinished.
+    pending: std::cell::Cell<bool>,
+    /// The order the window asked for its transfers.
+    journal: RefCell<Vec<&'static str>>,
 }
 
 impl Fake {
@@ -192,6 +199,41 @@ impl DeviceIo for Fake {
                 )));
             }
         }
+        Ok(())
+    }
+    fn snapshot(
+        &self,
+        at: Region<'_>,
+        len: usize,
+        _stream: crate::runtime_core::driver::Handle,
+    ) -> Result<usize> {
+        let slot = self.next_snapshot.get() % 2;
+        self.next_snapshot.set(slot + 1);
+        // The copy lands later, as the stream reaches it.
+        self.snapshots.borrow_mut()[slot] = Some((at.alloc.to_owned(), at.at, len));
+        self.journal.borrow_mut().push("snapshot");
+        Ok(slot)
+    }
+    fn snapshot_ready(&self, _slot: usize) -> Result<bool> {
+        Ok(!self.pending.get())
+    }
+    fn snapshot_into(&self, slot: usize, out: &mut Vec<u8>) -> Result<()> {
+        let held = self.snapshots.borrow();
+        let (alloc, at, len) = held[slot]
+            .as_ref()
+            .ok_or_else(|| invalid(format!("fake: no snapshot in slot {slot}")))?;
+        out.clear();
+        out.resize(*len, 0);
+        self.read(Region::new(alloc.as_str(), *at), out)
+    }
+    fn zero_on(
+        &self,
+        at: Region<'_>,
+        len: usize,
+        _stream: crate::runtime_core::driver::Handle,
+    ) -> Result<()> {
+        self.zero(at, len)?;
+        self.journal.borrow_mut().push("zero");
         Ok(())
     }
 }
@@ -424,4 +466,57 @@ fn every_table_of_the_layer_follows_the_move() {
     }
     // The rows the incoming expert left behind are the free rows for the next move.
     assert!(layer.free.is_some(), "the settle must hand over the rows it vacated");
+}
+
+#[test]
+fn a_window_snapshots_before_it_zeroes() {
+    let (fake, mut controller) = setup(4, 2);
+    assert!(controller.decode_step());
+    assert!(controller.sample(&fake, std::ptr::null_mut()).unwrap().is_none());
+    assert_eq!(*fake.journal.borrow(), ["snapshot", "zero"]);
+}
+
+#[test]
+fn a_pending_snapshot_keeps_the_window_open() {
+    let (fake, mut controller) = setup(4, 2);
+    assert!(controller.decode_step());
+    controller.sample(&fake, std::ptr::null_mut()).unwrap();
+    fake.pending.set(true);
+    assert!(controller.decode_step());
+    assert!(controller.sample(&fake, std::ptr::null_mut()).unwrap().is_none());
+    assert_eq!(
+        *fake.journal.borrow(),
+        ["snapshot", "zero"],
+        "an unfinished snapshot must not be read out or zeroed"
+    );
+    fake.pending.set(false);
+    assert!(controller.decode_step());
+    let window = controller.sample(&fake, std::ptr::null_mut()).unwrap();
+    assert!(window.is_some(), "the widened window closes once it lands");
+    assert_eq!(*fake.journal.borrow(), ["snapshot", "zero", "snapshot", "zero"]);
+}
+
+#[test]
+fn a_window_counts_only_the_traffic_inside_it() {
+    // Two of four slots are resident, so slots 2 and 3 land outside VRAM.
+    let (fake, mut controller) = setup(4, 2);
+    assert!(controller.decode_step());
+    assert!(controller.sample(&fake, std::ptr::null_mut()).unwrap().is_none());
+    set_counts(&fake, &controller.layers[0], &[1, 1, 3, 5, 0]);
+    assert!(controller.decode_step());
+    let window = controller
+        .sample(&fake, std::ptr::null_mut())
+        .unwrap()
+        .expect("a closed window");
+    assert_eq!(window.steps, 1);
+    assert_eq!(window.routes, 10.0);
+    assert!((window.miss - 0.8).abs() < 1e-9, "{window:?}");
+    assert!((window.worst - 0.8).abs() < 1e-9, "{window:?}");
+    // The zero that closed it leaves the next window empty.
+    assert!(controller.decode_step());
+    let empty = controller
+        .sample(&fake, std::ptr::null_mut())
+        .unwrap()
+        .expect("a closed window");
+    assert_eq!(empty.routes, 0.0);
 }
