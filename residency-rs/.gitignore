@@ -1,0 +1,4 @@
+target/
+python/*.so
+python/__pycache__/
+*.map

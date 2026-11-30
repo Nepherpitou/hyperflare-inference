@@ -66,7 +66,7 @@ crossterm = { version = "0.28", default-features = false, optional = true }
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
 # The production expert-residency policy (decay, price, margin, candidates): the same
 # crate the vllm engine loads as `expert_residency.so`.
-expert-residency = { path = "../../../../residency-rs", optional = true }
+expert-residency = { path = "../residency-rs", optional = true }
 
 [dev-dependencies]
 flare-selene = { path = "../selene", features = ["test-support"] }
