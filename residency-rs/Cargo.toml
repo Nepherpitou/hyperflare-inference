@@ -1,0 +1,32 @@
+[package]
+name = "expert-residency"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Adaptive expert-residency policy: hot-map maintenance, swap/flip slot memory, and the LFU move mathematics"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "expert_residency"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+python = ["dep:pyo3", "dep:numpy", "dep:ndarray"]
+# One binary for CPython 3.9+: a caller that cannot know which interpreter will import it (a container image rebuild, a
+# different host) wants this variant. The `python` feature is version-exact and slightly faster to build.
+abi3 = ["python", "pyo3/abi3-py39"]
+
+[dependencies]
+pyo3 = { version = "0.30", optional = true, features = ["extension-module"] }
+numpy = { version = "0.30", optional = true }
+ndarray = { version = "0.17", optional = true }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[[bench]]
+name = "rebalance"
+harness = false
