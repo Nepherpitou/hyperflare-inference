@@ -4529,6 +4529,7 @@ mod payload_core_tests {
                 &[0],
                 &super::super::LoadOptions::default(),
                 &crate::startup::StartupProgress::silent(),
+                &crate::hooks::Set::default(),
             )
         }
         .err()

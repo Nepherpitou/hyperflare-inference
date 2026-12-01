@@ -1080,12 +1080,15 @@ impl NativeResources {
             struct Captured {
                 handle: Handle,
                 nodes: Vec<Handle>,
+                /// Whether the reconstructed graph moves data through peer memory (an
+                /// in-graph Copy Engine node), so offload batches must be gated against it.
+                has_peer_copies: bool,
                 /// Every dependency as positions and its annotation, kept so a hook can
                 /// insert a node inside an edge without changing the capture's ports.
                 edges: Vec<(u32, u32, [u8; 8])>,
                 /// Position and payload of every kernel node, in build order.
                 kernels: Vec<crate::hooks::KernelNode>,
-                peer_copies: bool,
+                has_peer_copies: bool,
             }
             let mut built: Vec<Captured> = Vec::with_capacity(core.graphs.len());
             for graph in &core.graphs {
@@ -1491,7 +1494,7 @@ impl NativeResources {
                     nodes,
                     edges,
                     kernels,
-                    peer_copies: has_peer_copies,
+                    has_peer_copies,
                 });
                 phase.advance(1);
             }
@@ -1533,7 +1536,7 @@ impl NativeResources {
                     }));
                     self.lazy_is_spec.push(is_spec);
                     self.names.push(spec.name.clone());
-                    self.peer_copy_graphs.push(graph.peer_copies);
+                    self.peer_copy_graphs.push(graph.has_peer_copies);
                     continue;
                 }
                 let mut executable = null_mut();
@@ -1545,7 +1548,7 @@ impl NativeResources {
                 self.lazy_templates.push(None);
                 self.lazy_is_spec.push(false);
                 self.names.push(spec.name.clone());
-                self.peer_copy_graphs.push(graph.peer_copies);
+                self.peer_copy_graphs.push(graph.has_peer_copies);
                 driver.check(
                     "cuGraphUpload",
                     (driver.graph_upload)(executable, upload_stream),
