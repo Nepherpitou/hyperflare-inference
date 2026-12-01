@@ -23,7 +23,7 @@ use crate::hooks::{AssetsCtx, DevicesCtx, Hooks, StepEnd, StepStart};
 use crate::residency::controller::{Controller, LayerState};
 use crate::residency::io::DriverIo;
 use crate::runtime_core::driver::{Driver, Handle};
-use crate::{Failure, Result};
+use crate::Result;
 
 /// Allocation name the policy uses for the injected counter table.
 const COUNTER_ALLOC: &str = "residency.counters";
@@ -74,39 +74,27 @@ struct Counters {
 // them serializes every use; nothing here dereferences them on its own.
 unsafe impl Send for Counters {}
 
-/// Build this rank's integrator from the layout the pack ships.
+/// Build this rank's integrator from the pack's policy file and its own weight metadata.
 pub fn build(source: &crate::hooks::Source<'_>) -> Result<Box<dyn crate::hooks::Hooks>> {
-    let config = match source.root {
-        Some(root) => {
-            let path = root.join("residency.json");
-            if path.is_file() {
-                Some(Arc::new(super::layout::load_config(&path)?))
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
-    if let Some(cfg) = config {
-        Ok(Box::new(Residency {
-            config: cfg,
-            root: source.root.map(std::path::Path::to_path_buf),
-            rank: source.rank,
-            io: None,
-            plan: None,
-            maps: Vec::new(),
-            counters: None,
-            controller: None,
-            params: Vec::new(),
-            steps: 0,
-            decodes: 0,
-            idle: 0,
-        }))
-    } else {
-        Err(crate::Error::Admission(crate::AdmissionError::Feature(
-            Failure::new("Can't load residency config"),
-        )))
-    }
+    let config = Arc::new(super::layout::resolve(
+        source.root,
+        source.rank_body,
+        source.locations,
+    )?);
+    Ok(Box::new(Residency {
+        config,
+        root: source.root.map(std::path::Path::to_path_buf),
+        rank: source.rank,
+        io: None,
+        plan: None,
+        maps: Vec::new(),
+        counters: None,
+        controller: None,
+        params: Vec::new(),
+        steps: 0,
+        decodes: 0,
+        idle: 0,
+    }))
 }
 
 impl Residency {

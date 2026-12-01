@@ -17,6 +17,10 @@ pub struct Source<'a> {
     pub root: Option<&'a Path>,
     /// The rank this instance serves.
     pub rank: usize,
+    /// The served rank's signed body, when the core is a payload core.
+    pub rank_body: Option<&'a crate::core::schema::wire::RankBody>,
+    /// Payload locations of the served deployment, when the core is a payload core.
+    pub locations: Option<&'a crate::core::schema::wire::LocationSet>,
 }
 
 /// Builds one rank's integrator.

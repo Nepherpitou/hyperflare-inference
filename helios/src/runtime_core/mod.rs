@@ -143,34 +143,14 @@ pub(crate) fn model_root() -> Option<&'static std::path::Path> {
     MODEL_ROOT.get().map(std::path::PathBuf::as_path)
 }
 
-/// Record the served pack's directory so the loader can find `residency.json`.
+/// Record the served pack's directory so the loader can find `residency.json` there.
 pub fn set_model_root(path: &std::path::Path) {
     let root = if path.is_dir() {
         path
     } else {
         path.parent().unwrap_or(path)
     };
-    if MODEL_ROOT.set(root.to_path_buf()).is_ok() {
-        let path = root.join("residency.json");
-        crate::residency::note(match crate::residency::layout::load_config(&path) {
-            Ok(config) => format!(
-                "config {}: {} layers, decay {:.2}, candidates {}, publish every {}, residency on",
-                path.display(),
-                config.layers.len(),
-                config.settings.decay,
-                config.settings.candidates,
-                config.settings.publish_every
-            ),
-            Err(error) => {
-                let why = if path.is_file() {
-                    format!("unreadable: {error}")
-                } else {
-                    format!("absent: {}", path.display())
-                };
-                format!("residency off, {why}")
-            }
-        });
-    }
+    MODEL_ROOT.set(root.to_path_buf()).ok();
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the

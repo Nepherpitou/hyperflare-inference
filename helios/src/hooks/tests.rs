@@ -19,6 +19,8 @@ fn source() -> Source<'static> {
     Source {
         root: None,
         rank: 0,
+        rank_body: None,
+        locations: None,
     }
 }
 
