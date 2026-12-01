@@ -275,6 +275,22 @@ impl AuthorizedCore {
             AuthorizedKind::Payload(_) => None,
         }
     }
+
+    /// The served rank bodies and payload locations, for residency's derived layout.
+    pub(crate) fn residency_metadata(
+        &self,
+    ) -> Option<(
+        &[crate::core::schema::wire::RankBody],
+        &crate::core::schema::wire::LocationSet,
+    )> {
+        match &self.kind {
+            AuthorizedKind::Payload(core) => Some((
+                core.source.authorized.verified().ranks(),
+                core.source.locations(),
+            )),
+            AuthorizedKind::Legacy { .. } => None,
+        }
+    }
 }
 
 pub(super) enum AuthorizedKind {
@@ -1620,8 +1636,17 @@ pub struct PayloadSource {
     tokens: BTreeMap<String, Vec<u8>>,
     files: BTreeMap<String, super::archive::PayloadFile>,
     executables: BTreeMap<String, payload_wire::ExecutableResource>,
+    /// Payload locations of the deployment: payload id to companion file.
+    locations: crate::core::schema::wire::LocationSet,
     authorized: Arc<payload_auth::AuthorizedCore>,
     supporting_verified: bool,
+}
+
+impl PayloadSource {
+    /// Payload locations of the deployment: payload id to companion file.
+    pub fn locations(&self) -> &crate::core::schema::wire::LocationSet {
+        &self.locations
+    }
 }
 
 const HASH_CHUNK: usize = 4 << 20;
@@ -2582,6 +2607,7 @@ impl PayloadVerifiedCore {
             tokens,
             files,
             executables,
+            locations: metadata.locations,
             authorized,
             supporting_verified: verify_payloads,
         };

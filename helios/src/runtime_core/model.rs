@@ -387,10 +387,14 @@ impl Staged {
         let phase = progress.phase("Initializing hooks", None);
         let mut pending = Vec::with_capacity(devices.len());
         let mut names = Vec::new();
+        let residency = authorized.residency_metadata();
         for rank in 0..devices.len() {
             let source = crate::hooks::Source {
                 root: crate::runtime_core::model_root(),
                 rank,
+                rank_body: residency
+                    .and_then(|(bodies, _)| bodies.iter().find(|body| body.rank as usize == rank)),
+                locations: residency.map(|(_, locations)| locations),
             };
             let built = hooks.build(&phase, &source);
             if rank == 0 {
