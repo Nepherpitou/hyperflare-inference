@@ -916,6 +916,8 @@ impl Stream {
                 (self.driver.graph_exec_destroy)(executable as Handle),
             )
         }
+    }
+
     /// The driver handle of this stream, for a hook that enqueues its own work.
     pub(crate) fn raw(&self) -> Handle {
         self.handle as Handle

@@ -1494,7 +1494,6 @@ impl ServingOptions {
             max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
             no_mixed_prefill: self.no_mixed_prefill,
-            cuda_stack_limit: self.cuda_stack_limit,
             mtp_verification_token_budget: self
                 .mtp_verification_token_budget
                 .map(NonZeroUsize::get),

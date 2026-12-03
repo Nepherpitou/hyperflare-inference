@@ -363,8 +363,6 @@ impl Staged {
         devices: &[i32],
         options: &LoadOptions,
         progress: &StartupProgress,
-        agree: &mut dyn CacheAgreement,
-        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
         authorized.require_loadable()?;
         // Compatibility shim, kept at the entry of the load path: until the CLI populates
@@ -382,35 +380,6 @@ impl Staged {
             },
             _ => options.clone(),
         };
-        // Integrators are built before anything else is staged, so every phase of the
-        // load can carry one; the first point that reads device state comes later.
-        let phase = progress.phase("Initializing hooks", None);
-        let mut pending = Vec::with_capacity(devices.len());
-        let mut names = Vec::new();
-        let residency = authorized.residency_metadata();
-        for rank in 0..devices.len() {
-            let source = crate::hooks::Source {
-                root: crate::runtime_core::model_root(),
-                rank,
-                rank_body: residency
-                    .and_then(|(bodies, _)| bodies.iter().find(|body| body.rank as usize == rank)),
-                locations: residency.map(|(_, locations)| locations),
-            };
-            let built = hooks.build(&phase, &source);
-            if rank == 0 {
-                built.each(|hook| {
-                    names.push(hook.name());
-                    Ok(())
-                })?;
-            }
-            pending.push(built);
-        }
-        phase.finish(format!(
-            "Hooks [{}] loaded ({} of {})",
-            names.join(", "),
-            names.len(),
-            hooks.len(),
-        ));
         // The stack-limit override is resolved once here: the option, else
         // FLARE_CUDA_STACK_LIMIT; later stages read only `options.cuda_stack_limit`.
         let mut options = options.clone();
@@ -418,7 +387,6 @@ impl Staged {
             options.cuda_stack_limit,
             std::env::var(super::STACK_LIMIT_ENV).ok().as_deref(),
         )?;
-        let options = &options;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
@@ -794,7 +762,38 @@ impl NativeModel {
         options: &LoadOptions,
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
+        hooks: &crate::hooks::Set,
     ) -> Result<Self> {
+        let residency = authorized.residency_metadata().map(|(bodies, locations)| {
+            (bodies.to_vec(), locations.clone())
+        });
+        let mut pending = Vec::with_capacity(devices.len());
+        let mut names = Vec::new();
+        let phase = progress.phase("Initializing hooks", None);
+        for rank in 0..devices.len() {
+            let source = crate::hooks::Source {
+                root: crate::runtime_core::model_root(),
+                rank,
+                rank_body: residency
+                    .as_ref()
+                    .and_then(|(bodies, _)| bodies.iter().find(|body| body.rank as usize == rank)),
+                locations: residency.as_ref().map(|(_, locations)| locations),
+            };
+            let built = hooks.build(&phase, &source);
+            if rank == 0 {
+                built.each(|hook| {
+                    names.push(hook.name());
+                    Ok(())
+                })?;
+            }
+            pending.push(built);
+        }
+        phase.finish(format!(
+            "Hooks [{}] loaded ({} of {})",
+            names.join(", "),
+            names.len(),
+            hooks.len(),
+        ));
         let Staged {
             mut cores,
             files,

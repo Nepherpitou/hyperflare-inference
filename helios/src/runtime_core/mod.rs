@@ -41,8 +41,6 @@ pub mod preparation;
 mod protection;
 mod protobuf;
 pub use protobuf::wire;
-mod stack_limit;
-pub use stack_limit::{STACK_LIMIT_ENV, parse_stack_limit};
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
     from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,
@@ -1088,7 +1086,6 @@ impl NativeResources {
                 edges: Vec<(u32, u32, [u8; 8])>,
                 /// Position and payload of every kernel node, in build order.
                 kernels: Vec<crate::hooks::KernelNode>,
-                has_peer_copies: bool,
             }
             let mut built: Vec<Captured> = Vec::with_capacity(core.graphs.len());
             for graph in &core.graphs {
@@ -2157,20 +2154,6 @@ unsafe fn apply_context_settings(
         }
         configured
     }
-}
-
-/// TP3 merged expert bank (`mixed-<index>-<device bytes>`): device bytes of a VRAM/host-NUMA allocation.
-fn mixed_device_bytes(allocation: &format::Allocation) -> Option<usize> {
-    mixed_device_bytes_named(&allocation.name, allocation.nbytes as u64).map(|bytes| bytes as usize)
-}
-
-/// Same, from an allocation name and size (wire bundle indexes carry names, not `format::Allocation`s).
-/// A declared device prefix larger than the allocation is rejected (treated as a plain device allocation)
-/// instead of underflowing the host tail size.
-pub(super) fn mixed_device_bytes_named(name: &str, nbytes: u64) -> Option<u64> {
-    let rest = name.strip_prefix("mixed-")?;
-    let bytes: u64 = rest.rsplit_once('-')?.1.parse().ok()?;
-    (bytes <= nbytes).then_some(bytes)
 }
 
 #[cfg(test)]
